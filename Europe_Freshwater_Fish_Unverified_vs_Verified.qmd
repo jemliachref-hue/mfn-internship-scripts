@@ -1,0 +1,620 @@
+---
+title: "Europe Freshwater Fish – Unverified vs Verified Distribution Comparison"
+author: "Achref Jemli"
+format: docx
+editor: visual
+markdown:
+  wrap: 60
+editor_options:
+  chunk_output_type: console
+---
+
+## Overview
+
+This script produces a **side-by-side comparison** of unverified and verified distribution records for freshwater fish species across all of Europe. For every species in the Western Palaearctic checklist, two maps are generated:
+
+- **LEFT map** — Unverified records: all GBIF points that fall geographically inside Europe, with no quality filter. Every point is kept exactly as reported by GBIF.
+
+- **RIGHT map** — Verified records: only points that fall **strictly inside** the species' own IUCN range polygon are retained. All other points are discarded.
+
+Both maps share the same IUCN reference polygon overlay and the same river network, so the effect of the IUCN filter is immediately visible.
+
+**Dot colours:**
+
+| Colour   | Meaning                                          |
+|----------|--------------------------------------------------|
+| 🟢 Green | Verified — point falls inside the IUCN range     |
+| 🔵 Blue  | Unverified — point kept regardless of IUCN range |
+
+------------------------------------------------------------------------
+
+### Step 1 – Libraries
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(readxl)
+library(writexl)
+library(sf)
+library(lwgeom)
+library(rgbif)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(ggspatial)
+library(ggpubr)
+library(ggplot2)
+library(gt)
+library(flextable)
+library(conflicted)
+
+# Resolve conflicts
+conflicts_prefer(flextable::border)
+conflicts_prefer(flextable::font)
+conflicts_prefer(flextable::rotate)
+conflicts_prefer(flextable::compose)
+conflicts_prefer(dplyr::filter)
+conflicts_prefer(dplyr::select)
+conflicts_prefer(dplyr::rename)
+conflicts_prefer(dplyr::count)
+conflicts_prefer(dplyr::mutate)
+conflicts_prefer(dplyr::summarise)
+conflicts_prefer(dplyr::lag)
+conflicts_prefer(dplyr::first)
+```
+
+------------------------------------------------------------------------
+
+### Step 2 – Load Species Checklist & Create Output Folders
+
+```{r load-checklist}
+# ── Output folders ────────────────────────────────────────────
+output_folder <- "Data/Europe_Freshwater_Fish_Comparison"
+maps_folder   <- file.path(output_folder, "maps_comparison")
+
+for (f in c(output_folder, maps_folder)) {
+  if (!dir.exists(f)) {
+    dir.create(f, recursive = TRUE)
+    message("Created folder: ", f)
+  }
+}
+
+# ── Species checklist ─────────────────────────────────────────
+species_df   <- read_excel(
+  "Data/Freshwater fishes of the Western Palaearctics 15.02.26.xlsx"
+)
+species_list <- species_df |> pull(Species) |> unique() |> na.omit()
+
+# Strip author strings → keep only "Genus species" binomials
+clean_names <- gsub("^(\\w+\\s+\\w+).*$", "\\1", species_list) |>
+               trimws() |> unique()
+
+print(paste(
+  "Loaded", length(species_list), "entries →",
+  length(clean_names), "unique binomials."
+))
+```
+
+------------------------------------------------------------------------
+
+### Step 3 – Geographic Infrastructure
+
+```{r geo-setup}
+# ── Europe study area ─────────────────────────────────────────
+world_subunits <- ne_states(returnclass = "sf")
+st_agr(world_subunits) <- "constant"
+
+european_countries <- c(
+  "Albania", "Andorra", "Austria", "Belgium",
+  "Bosnia and Herzegovina", "Bulgaria", "Croatia",
+  "Cyprus", "Czech Republic", "Denmark", "Estonia",
+  "Finland", "France", "Germany", "Greece", "Hungary",
+  "Iceland", "Ireland", "Italy", "Kosovo", "Latvia",
+  "Liechtenstein", "Lithuania", "Luxembourg", "Malta",
+  "Moldova", "Monaco", "Montenegro", "Netherlands",
+  "North Macedonia", "Norway", "Poland", "Portugal",
+  "Romania", "San Marino", "Serbia", "Slovakia",
+  "Slovenia", "Spain", "Sweden", "Switzerland",
+  "Ukraine", "United Kingdom", "Vatican",
+  "Armenia", "Azerbaijan", "Belarus", "Georgia",
+  "Kazakhstan", "Russia", "Turkey"
+)
+
+study_area <- world_subunits |>
+  filter(admin %in% european_countries)
+
+missing_check <- setdiff(european_countries,
+                         unique(study_area$admin))
+if (length(missing_check) > 0) {
+  message("Note – countries not found in ne_states: ",
+          paste(missing_check, collapse = ", "))
+}
+
+message("Study area: ", n_distinct(study_area$admin),
+        " countries/territories loaded.")
+
+# ── IUCN range polygons ───────────────────────────────────────
+message("Loading IUCN range layers...")
+
+load_iucn <- function(layer) {
+  st_read("Data/IUCN_data/FW_FISH", layer = layer,
+          quiet = TRUE) |>
+    st_transform(crs = 4326) |>
+    st_make_valid() |>
+    mutate(binomial = as.character(sci_name))
+}
+
+iucn_all <- bind_rows(
+  load_iucn("FW_FISH_PART1"),
+  load_iucn("FW_FISH_PART2"),
+  load_iucn("FW_FISH_PART3")
+) |>
+  st_make_valid()
+
+# Subset to checklist species only
+iucn_checklist <- iucn_all |> filter(binomial %in% clean_names)
+message("IUCN polygons for checklist species: ",
+        nrow(iucn_checklist))
+
+# ── HydroRIVERS – Europe layer ────────────────────────────────
+hydro_raw <- tryCatch(
+  st_read("Data/HydroRivers_files/HydroRIVERS_v10_eu.shp",
+          quiet = TRUE),
+  error = function(e) {
+    message("Europe file not found, trying as_eu file...")
+    st_read(
+      "Data/HydroRivers_files/HydroRIVERS_v10_as_eu.shp",
+      quiet = TRUE
+    )
+  }
+)
+
+st_agr(hydro_raw) <- "constant"
+
+sf_use_s2(FALSE)
+rivers_clean <- suppressWarnings(
+  st_intersection(hydro_raw, study_area)
+) |>
+  st_transform(crs = 4326) |>
+  filter(DIS_AV_CMS > 0.02)
+sf_use_s2(TRUE)
+
+message("River segments loaded: ", nrow(rivers_clean))
+```
+
+------------------------------------------------------------------------
+
+### Step 4 – Download All GBIF Points (Unverified)
+
+Downloads all GBIF records for every species inside Europe with no quality filter. Results are cached locally so the download only runs once.
+
+```{r gbif-download}
+cache_folder <- "Data/Europe_gbif_cache_unverified"
+if (!dir.exists(cache_folder)) {
+  dir.create(cache_folder, recursive = TRUE)
+}
+
+all_points <- list()
+
+for (sp in species_list) {
+  clean_sp  <- gsub("^(\\w+\\s+\\w+).*$", "\\1", sp) |> trimws()
+  safe_name <- gsub("[^[:alnum:]]", "_", tolower(clean_sp)) |>
+               gsub("_+", "_", x = _)
+  cache_file <- file.path(
+    cache_folder,
+    paste0(safe_name, "_europe_unverified.rds")
+  )
+
+  if (file.exists(cache_file)) {
+    message("🔄 [Cached] ", clean_sp)
+    pts <- readRDS(cache_file)
+    if (nrow(pts) > 0) all_points[[sp]] <- pts
+    next
+  }
+
+  pts <- tibble(
+    species_original = character(),
+    clean_name       = character(),
+    basis_of_record  = character(),
+    geometry         = st_sfc()
+  ) |> st_as_sf(crs = 4326)
+
+  message("📥 [GBIF] ", clean_sp)
+  res <- tryCatch(
+    occ_data(scientificName = clean_sp,
+             hasCoordinate  = TRUE,
+             limit          = 1000),
+    error = function(e) NULL
+  )
+
+  if (!is.null(res$data) && nrow(res$data) > 0 &&
+      all(c("decimalLatitude",
+            "decimalLongitude") %in% names(res$data))) {
+
+    raw <- res$data
+    if (!"basisOfRecord" %in% names(raw))
+      raw$basisOfRecord <- NA_character_
+
+    df <- raw |>
+      select(decimalLatitude, decimalLongitude,
+             basisOfRecord) |>
+      filter(!is.na(decimalLatitude),
+             !is.na(decimalLongitude)) |>
+      filter(!(decimalLatitude == 0 &
+               decimalLongitude == 0)) |>
+      mutate(
+        species_original = sp,
+        clean_name       = clean_sp,
+        basis_of_record  = basisOfRecord
+      )
+
+    if (nrow(df) > 0) {
+      sp_sf <- st_as_sf(
+        df,
+        coords = c("decimalLongitude", "decimalLatitude"),
+        crs = 4326
+      )
+      sf_use_s2(FALSE)
+      pts <- suppressWarnings(
+        st_intersection(sp_sf, study_area)
+      ) |>
+        select(species_original, clean_name,
+               basis_of_record,
+               country = admin, subunit = name)
+      sf_use_s2(TRUE)
+    }
+  }
+
+  tryCatch(
+    saveRDS(pts, cache_file),
+    error = function(e) warning("Cache write failed: ", sp)
+  )
+  if (nrow(pts) > 0) all_points[[sp]] <- pts
+  Sys.sleep(0.1)
+}
+
+unverified_all <- if (length(all_points) > 0) {
+  bind_rows(all_points) |>
+    st_as_sf() |>
+    mutate(record_type = "Unverified")
+} else {
+  stop("No GBIF points downloaded.")
+}
+
+print(paste("Total unverified points:", nrow(unverified_all)))
+```
+
+------------------------------------------------------------------------
+
+### Step 5 – IUCN Verification Filter
+
+Every point must fall **strictly inside** its own species' IUCN range polygon to be kept in the verified dataset. Points outside all known ranges are discarded.
+
+```{r iucn-filter}
+message("Applying IUCN verification filter...")
+
+sf_use_s2(FALSE)
+
+points_joined <- st_join(
+  unverified_all,
+  iucn_checklist[, "binomial"],
+  join = st_within,
+  left = TRUE
+)
+
+sf_use_s2(TRUE)
+
+# Keep only points where IUCN species matches GBIF name
+verified_all <- points_joined |>
+  filter(!is.na(binomial), binomial == clean_name) |>
+  select(-binomial) |>
+  mutate(record_type = "Verified") |>
+  distinct()
+
+message("Unverified records: ", nrow(unverified_all))
+message("Verified records:   ", nrow(verified_all),
+        "  (discarded: ",
+        nrow(unverified_all) - nrow(verified_all), ")")
+```
+
+------------------------------------------------------------------------
+
+### Step 6 – Summary Table
+
+```{r summary-table}
+comparison_tbl <- tibble(
+  Dataset      = c("Unverified (all GBIF)",
+                   "Verified (IUCN filter)"),
+  `N Records`  = c(nrow(unverified_all),
+                   nrow(verified_all)),
+  `Discarded`  = c(0L,
+                   nrow(unverified_all) - nrow(verified_all)),
+  `% Retained` = c(100,
+                   round(nrow(verified_all) /
+                         nrow(unverified_all) * 100, 1))
+)
+
+comparison_tbl |>
+  gt::gt() |>
+  gt::tab_header(
+    title    = "Unverified vs Verified – Record Counts",
+    subtitle = "Europe Freshwater Fish | GBIF vs IUCN-filtered"
+  ) |>
+  gt::cols_label(
+    Dataset      = "Dataset",
+    `N Records`  = "Records Kept",
+    `Discarded`  = "Records Removed",
+    `% Retained` = "% Retained"
+  ) |>
+  gt::tab_style(
+    style     = list(
+      gt::cell_fill(color = "#1e3a5f"),
+      gt::cell_text(color = "white", weight = "bold")
+    ),
+    locations = gt::cells_column_labels()
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_fill(color = "#d1fae5"),
+    locations = gt::cells_body(
+      rows = Dataset == "Verified (IUCN filter)"
+    )
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_text(color = "#dc2626", weight = "bold"),
+    locations = gt::cells_body(columns = `Discarded`,
+                               rows    = `Discarded` > 0)
+  ) |>
+  gt::tab_options(
+    table.font.size  = 11,
+    data_row.padding = gt::px(8)
+  ) |>
+  gt::gtsave(
+    filename = file.path(
+      output_folder,
+      "Europe_Unverified_vs_Verified_Summary.pdf"
+    )
+  )
+
+message("Saved: Europe_Unverified_vs_Verified_Summary.pdf")
+print(comparison_tbl)
+```
+
+------------------------------------------------------------------------
+
+### Step 7 – Side-by-Side Comparison Maps
+
+Generates one PNG per species:
+
+- **Left panel** — all GBIF records (blue dots, no filter)
+- **Right panel** — only IUCN-verified records (green dots)
+
+Both panels share the same zoom extent, IUCN reference polygon, and river overlay.
+
+```{r maps, eval=FALSE}
+# Set eval=TRUE to generate maps for all species.
+
+# Remove old maps first
+old_maps <- list.files(maps_folder, pattern = "\\.png$",
+                       full.names = TRUE)
+if (length(old_maps) > 0) file.remove(old_maps)
+
+# ── Single-panel map helper ───────────────────────────────────
+make_panel <- function(pts, sp, iucn_poly,
+                       subtitle_text, dot_colour) {
+
+  if (nrow(pts) == 0) {
+    return(
+      ggplot() +
+        geom_sf(data = study_area,
+                fill = "#f4f4f5", color = "#d4d4d8",
+                linewidth = 0.25) +
+        labs(title    = sp,
+             subtitle = subtitle_text,
+             caption  = "No records") +
+        theme_minimal() +
+        theme(plot.title = element_text(
+          face = "bold.italic", size = 9
+        ))
+    )
+  }
+
+  # Fixed full Europe extent — same view for every species
+  xlim <- c(-25, 65)
+  ylim <- c(34,  72)
+
+  p <- ggplot() +
+    geom_sf(data = study_area,
+            fill = "#f4f4f5", color = "#d4d4d8",
+            linewidth = 0.25) +
+    geom_sf(data = rivers_clean,
+            aes(linewidth = DIS_AV_CMS),
+            color = "#38bdf8", alpha = 0.35) +
+    scale_linewidth_continuous(range = c(0.1, 0.9),
+                               guide = "none") +
+    # IUCN reference polygon (dashed outline)
+    {if (!is.null(iucn_poly) && nrow(iucn_poly) > 0)
+      geom_sf(data      = iucn_poly,
+              fill      = "#10b981", alpha    = 0.08,
+              color     = "#059669", linetype = "dashed",
+              linewidth = 0.4)} +
+    geom_sf(data  = pts,
+            color = dot_colour,
+            size  = 1.8, alpha = 0.80) +
+    coord_sf(xlim = xlim, ylim = ylim, expand = FALSE) +
+    labs(title    = sp,
+         subtitle = subtitle_text,
+         x = NULL, y = NULL) +
+    theme_minimal(base_size = 9) +
+    theme(
+      plot.title       = element_text(face  = "bold.italic",
+                                      size  = 9,
+                                      color = "#1e293b"),
+      plot.subtitle    = element_text(size  = 7.5,
+                                      color = "#64748b"),
+      panel.background = element_rect(fill  = "#f0f9ff",
+                                      color = NA),
+      panel.grid.major = element_line(color     = "#f1f5f9",
+                                      linewidth = 0.3),
+      legend.position  = "none"
+    ) +
+    annotation_scale(location  = "bl",
+                     width_hint = 0.15,
+                     text_col  = "#334155",
+                     text_cex  = 0.55)
+  return(p)
+}
+
+# ── Generate one PNG per species ──────────────────────────────
+all_species <- union(
+  unique(unverified_all$clean_name),
+  unique(verified_all$clean_name)
+)
+
+message("Generating comparison maps for ",
+        length(all_species), " species...")
+
+for (sp in all_species) {
+
+  pts_unv <- unverified_all |> filter(clean_name == sp)
+  pts_v   <- verified_all   |> filter(clean_name == sp)
+  sp_iucn <- iucn_checklist |> filter(binomial   == sp)
+
+  n_unv <- nrow(pts_unv)
+  n_v   <- nrow(pts_v)
+
+  if (n_unv == 0 && n_v == 0) {
+    message("  Skipping (no records): ", sp)
+    next
+  }
+
+  # Left: unverified (blue)
+  p_left <- make_panel(
+    pts           = pts_unv,
+    sp            = sp,
+    iucn_poly     = sp_iucn,
+    subtitle_text = paste0("Unverified  |  n = ", n_unv,
+                           "  (all GBIF records)"),
+    dot_colour    = "#3b82f6"   # blue
+  )
+
+  # Right: verified (green)
+  p_right <- make_panel(
+    pts           = pts_v,
+    sp            = sp,
+    iucn_poly     = sp_iucn,
+    subtitle_text = paste0("Verified  |  n = ", n_v,
+                           "  (inside IUCN range only)"),
+    dot_colour    = "#27ae60"   # green
+  )
+
+  # Combine side by side
+  combined <- ggpubr::ggarrange(
+    p_left, p_right,
+    ncol   = 2,
+    legend = "none"
+  )
+
+  combined <- ggpubr::annotate_figure(
+    combined,
+    top = ggpubr::text_grob(
+      paste("Distribution Comparison –", sp),
+      face = "bold.italic", size = 11, color = "#1e293b"
+    ),
+    bottom = ggpubr::text_grob(
+      paste0(
+        "🔵 Blue = all GBIF records (unverified)  |  ",
+        "🟢 Green = records inside IUCN range (verified)  |  ",
+        "Dashed polygon = IUCN reference range  |  ",
+        "Blue lines = HydroRIVERS  |  ",
+        "Source: GBIF + IUCN Red List"
+      ),
+      size = 6.5, color = "#64748b"
+    )
+  )
+
+  out_name <- paste0(
+    gsub(" ", "_", tolower(sp)),
+    "_europe_unverified_vs_verified.png"
+  )
+
+  ggsave(
+    file.path(maps_folder, out_name),
+    plot   = combined,
+    width  = 23.4,
+    height = 9.5,
+    dpi    = 300
+  )
+  message("  Saved: ", out_name,
+          "  (unv: ", n_unv, " | ver: ", n_v, ")")
+}
+
+message("All maps saved to: ", maps_folder)
+```
+
+------------------------------------------------------------------------
+
+### Step 8 – Export Excel Workbook
+
+```{r export}
+to_flat <- function(sf_obj, label) {
+  if (nrow(sf_obj) == 0) return(tibble())
+  coords <- st_coordinates(sf_obj)
+  sf_obj |>
+    st_drop_geometry() |>
+    mutate(
+      Dataset   = label,
+      Longitude = coords[, 1],
+      Latitude  = coords[, 2]
+    ) |>
+    select(
+      Dataset,
+      `GBIF Binomial`   = clean_name,
+      `Basis of Record` = basis_of_record,
+      Country           = country,
+      Longitude, Latitude
+    ) |>
+    distinct()
+}
+
+unv_table <- to_flat(unverified_all, "Unverified")
+v_table   <- to_flat(verified_all,   "Verified")
+
+unv_by_country <- unv_table |>
+  count(`GBIF Binomial`, Country, name = "N Records") |>
+  arrange(`GBIF Binomial`, desc(`N Records`))
+
+v_by_country <- v_table |>
+  count(`GBIF Binomial`, Country, name = "N Records") |>
+  arrange(`GBIF Binomial`, desc(`N Records`))
+
+count_comparison <- tibble(
+  Dataset         = c("Unverified (all GBIF)",
+                       "Verified (IUCN filter)"),
+  `Total Records` = c(nrow(unv_table), nrow(v_table)),
+  `Discarded`     = c(0L,
+                       nrow(unv_table) - nrow(v_table)),
+  `% Retained`    = c(100,
+                       round(nrow(v_table) /
+                             nrow(unv_table) * 100, 1))
+)
+
+write_xlsx(
+  list(
+    Unverified_All        = unv_table,
+    Verified_All          = v_table,
+    Unverified_By_Country = unv_by_country,
+    Verified_By_Country   = v_by_country,
+    Record_Count_Comparison = count_comparison
+  ),
+  path = file.path(
+    output_folder,
+    "Europe_Freshwater_Fish_Unverified_vs_Verified.xlsx"
+  )
+)
+
+print(paste(
+  "Export complete. |",
+  nrow(unv_table), "unverified records |",
+  nrow(v_table),   "verified records |",
+  round(nrow(v_table) / nrow(unv_table) * 100, 1),
+  "% retained after IUCN filter."
+))
+```

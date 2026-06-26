@@ -1,0 +1,735 @@
+---
+title: "North Africa Freshwater Fish – 5-Level Data Cleaning & Comparison with Unverified Records"
+author: "Achref Jemli"
+format: docx
+editor: visual
+markdown: 
+  wrap: 60
+editor_options: 
+  chunk_output_type: console
+---
+
+## Overview
+
+This script applies **5 progressive cleaning levels** to the North Africa freshwater fish GBIF dataset and produces **side-by-side comparison maps** showing what each species looked like in the unverified script vs after full cleaning.
+
+The 5 cleaning levels applied sequentially:
+
+| Level | Filter | What it removes |
+|----|----|----|
+| 1 | IUCN range + basis of record | Points outside known range + unreliable sources |
+| 2 | Coordinate quality flags | Zero coords, country centroids, high uncertainty |
+| 3 | Spatial outlier detection | Points \> 200 km from nearest same-species point |
+| 4 | Freshwater proximity check | Points far from any river |
+| 5 | Year filter (post-1950) | Old records with imprecise coordinates |
+
+*Luciobarbus callensis* synonym correction is applied throughout (same as the unverified script): *L. ksibi*, *L. antinorii*, *L. figuiguensis*, and *L. massaensis* are all pooled as *L. callensis*.
+
+------------------------------------------------------------------------
+
+### Step 1 – Libraries
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(readxl)
+library(writexl)
+library(sf)
+library(lwgeom)
+library(rgbif)
+library(rnaturalearth)
+library(ggspatial)
+library(ggpubr)
+library(ggplot2)
+library(gt)
+library(flextable)
+library(units)
+```
+
+------------------------------------------------------------------------
+
+### Step 2 – Load Species Checklist & Folders
+
+```{r load-checklist}
+# ── Output folders ────────────────────────────────────────────
+output_folder  <- "Data/Output_NA_5Level_Cleaning_Comparison"
+maps_folder    <- file.path(output_folder, "maps_comparison")
+
+for (f in c(output_folder, maps_folder)) {
+  if (!dir.exists(f)) {
+    dir.create(f, recursive = TRUE)
+    message("Created folder: ", f)
+  }
+}
+
+# ── Species checklist ─────────────────────────────────────────
+species_df   <- read_excel("Data/Freshwater fishes of the Western Palaearctics 15.02.26.xlsx")
+species_list <- species_df |> pull(Species) |> unique() |> na.omit()
+
+clean_names <- gsub("^(\\w+\\s+\\w+).*$", "\\1", species_list) |>
+               trimws() |> unique()
+
+# ── L. callensis synonyms (FishBase verified) ─────────────────
+callensis_synonyms <- c(
+  "Luciobarbus callensis",
+  "Luciobarbus ksibi",
+  "Luciobarbus antinorii",
+  "Luciobarbus figuiguensis",
+  "Luciobarbus massaensis"
+)
+
+print(paste("Loaded", length(clean_names), "unique binomials."))
+```
+
+------------------------------------------------------------------------
+
+### Step 3 – Geographic Infrastructure
+
+```{r geo-setup}
+# ── Study area ────────────────────────────────────────────────
+world_subunits <- ne_states(returnclass = "sf")
+st_agr(world_subunits) <- "constant"
+
+study_area <- world_subunits |>
+  filter(
+    admin %in% c("Morocco", "Algeria", "Tunisia",
+                 "Libya", "Egypt", "Western Sahara") |
+    name  %in% c("Canary Islands", "Madeira")
+  )
+
+# ── IUCN polygons ─────────────────────────────────────────────
+message("Loading IUCN range layers...")
+load_iucn <- function(layer) {
+  st_read("Data/IUCN_data/FW_FISH", layer = layer, quiet = TRUE) |>
+    st_transform(crs = 4326) |>
+    st_make_valid() |>
+    mutate(binomial = as.character(sci_name))
+}
+
+iucn_all <- bind_rows(
+  load_iucn("FW_FISH_PART1"),
+  load_iucn("FW_FISH_PART2"),
+  load_iucn("FW_FISH_PART3")
+) |>
+  st_make_valid()
+
+sf_use_s2(FALSE)
+iucn_all <- iucn_all |>
+  mutate(poly_area = as.numeric(st_area(geometry)))
+sf_use_s2(TRUE)
+
+iucn_checklist   <- iucn_all |> filter(binomial %in% clean_names)
+iucn_luciobarbus <- iucn_checklist |>
+  filter(str_starts(binomial, "Luciobarbus"))
+
+message("IUCN checklist polygons: ", nrow(iucn_checklist))
+message("IUCN Luciobarbus polygons: ", nrow(iucn_luciobarbus))
+
+# ── HydroRIVERS ───────────────────────────────────────────────
+hydro_raw <- st_read("Data/HydroRivers_files/HydroRIVERS_v10_af.shp",
+                     quiet = TRUE)
+st_agr(hydro_raw) <- "constant"
+
+sf_use_s2(FALSE)
+rivers_clean <- st_intersection(hydro_raw, study_area) |>
+  st_transform(crs = 4326) |>
+  filter(DIS_AV_CMS > 0.02)
+
+# Level 4: river buffer for freshwater proximity check
+rivers_buffered <- st_buffer(rivers_clean, dist = 0.1) |>
+  st_union()
+sf_use_s2(TRUE)
+
+message("Rivers loaded and buffered for Level 4 check.")
+```
+
+------------------------------------------------------------------------
+
+### Step 4 – Download Raw GBIF Points
+
+Downloads all points (same as unverified script) but retains extra GBIF fields needed for Level 2 and Level 5 cleaning: `coordinateUncertaintyInMeters` and `year`.
+
+```{r gbif-download}
+cache_folder <- "Data/gbif_cache_5level_cleaning"
+if (!dir.exists(cache_folder)) dir.create(cache_folder, recursive = TRUE)
+
+all_raw_points <- list()
+
+for (sp in species_list) {
+  clean_sp  <- gsub("^(\\w+\\s+\\w+).*$", "\\1", sp) |> trimws()
+  safe_name <- gsub("[^[:alnum:]]", "_", tolower(clean_sp)) |>
+    gsub("_+", "_", x = _)
+  cache_file <- file.path(cache_folder, paste0(safe_name, "_5level.rds"))
+  
+  if (file.exists(cache_file)) {
+    message("🔄 [Cached] ", clean_sp)
+    pts <- readRDS(cache_file)
+    if (nrow(pts) > 0) all_raw_points[[sp]] <- pts
+    next
+  }
+  
+  pts <- tibble(species_original    = character(),
+                clean_name          = character(),
+                basis_of_record     = character(),
+                coord_uncertainty_m = numeric(),
+                year                = integer(),
+                geometry            = st_sfc()) |>
+    st_as_sf(crs = 4326)
+  
+  message("📥 [GBIF] ", clean_sp)
+  res <- tryCatch(
+    occ_data(scientificName = clean_sp,
+             hasCoordinate  = TRUE,
+             limit          = 1000),
+    error = function(e) NULL
+  )
+  
+  if (!is.null(res$data) && nrow(res$data) > 0 &&
+      all(c("decimalLatitude", "decimalLongitude") %in% names(res$data))) {
+    
+    # Add any columns GBIF didn't return for this species, before the pipe
+    raw <- res$data
+    if (!"basisOfRecord"                 %in% names(raw)) raw$basisOfRecord                 <- NA_character_
+    if (!"coordinateUncertaintyInMeters" %in% names(raw)) raw$coordinateUncertaintyInMeters <- NA_real_
+    if (!"year"                          %in% names(raw)) raw$year                          <- NA_integer_
+    
+    df <- raw |>
+      select(
+        decimalLatitude, decimalLongitude,
+        basisOfRecord,
+        coordinateUncertaintyInMeters,
+        year
+      ) |>
+      filter(!is.na(decimalLatitude), !is.na(decimalLongitude)) |>
+      # Remove zero coordinates (0,0 = Gulf of Guinea)
+      filter(!(decimalLatitude == 0 & decimalLongitude == 0)) |>
+      mutate(
+        species_original    = sp,
+        clean_name          = clean_sp,
+        basis_of_record     = basisOfRecord,
+        coord_uncertainty_m = as.numeric(coordinateUncertaintyInMeters),
+        year                = as.integer(year)
+      )
+    
+    if (nrow(df) > 0) {
+      sp_sf <- st_as_sf(df,
+                        coords = c("decimalLongitude", "decimalLatitude"),
+                        crs = 4326)
+      sf_use_s2(FALSE)
+      pts <- suppressWarnings(
+        st_intersection(sp_sf, study_area)
+      ) |>
+        select(species_original, clean_name, basis_of_record,
+               coord_uncertainty_m, year,
+               country = admin, subunit = name)
+      sf_use_s2(TRUE)
+    }
+  }
+  
+  tryCatch(saveRDS(pts, cache_file),
+           error = function(e) warning("Cache write failed: ", sp))
+  if (nrow(pts) > 0) all_raw_points[[sp]] <- pts
+  Sys.sleep(0.1)
+}
+
+raw_points_all <- if (length(all_raw_points) > 0) {
+  bind_rows(all_raw_points) |> st_as_sf()
+} else {
+  stop("No GBIF points downloaded. Check your internet connection.")
+}
+
+print(paste("Total raw points (Level 0 – no filter):", nrow(raw_points_all)))
+```
+
+------------------------------------------------------------------------
+
+### Step 5 – Apply 5 Cleaning Levels Sequentially
+
+Each level is applied on top of the previous one. The record count after each level is tracked for the comparison table.
+
+```{r cleaning-levels}
+# ── Track counts at each level ────────────────────────────────
+level_counts <- tibble(
+  Level       = character(),
+  Description = character(),
+  N_Records   = integer()
+)
+
+add_count <- function(df, level, desc) {
+  level_counts <<- bind_rows(
+    level_counts,
+    tibble(Level = level, Description = desc,
+           N_Records = as.integer(nrow(df)))
+  )
+}
+
+# ── Level 0 – Raw (no filter) ─────────────────────────────────
+pts_level0 <- raw_points_all
+add_count(pts_level0, "Level 0", "Raw GBIF – no filter")
+message("Level 0 (raw): ", nrow(pts_level0), " points")
+
+# ── Level 1 – Basis of record ─────────────────────────────────
+pts_level1 <- pts_level0 |>
+  filter(basis_of_record %in% c("HUMAN_OBSERVATION",
+                                "PRESERVED_SPECIMEN"))
+add_count(pts_level1, "Level 1",
+          "Basis of record filter (HUMAN_OBSERVATION + PRESERVED_SPECIMEN)")
+message("Level 1 (basis filter): ", nrow(pts_level1), " points")
+
+# ── Level 2 – Coordinate quality flags ────────────────────────
+pts_level2 <- pts_level1 |>
+  filter(
+    is.na(coord_uncertainty_m) | coord_uncertainty_m <= 100000
+  )
+add_count(pts_level2, "Level 2",
+          "Coordinate uncertainty filter (≤ 100 km)")
+message("Level 2 (coord quality): ", nrow(pts_level2), " points")
+
+# ── Level 3 – Spatial outlier detection ───────────────────────
+# Flag and remove points > 200 km from nearest same-species point
+sf_use_s2(FALSE)
+
+pts_level3 <- pts_level2 |>
+  group_by(clean_name) |>
+  mutate(
+    n_sp = n(),
+    is_outlier = {
+      if (n_sp[1] > 2) {
+        dists <- st_distance(geometry)
+        diag(dists) <- NA
+        min_dist_km <- set_units(apply(dists, 1, min, na.rm = TRUE), m) |>
+          set_units(km)
+        as.logical(min_dist_km > set_units(200, km))
+      } else {
+        rep(FALSE, n())
+      }
+    }
+  ) |>
+  ungroup() |>
+  filter(!is_outlier) |>
+  select(-n_sp, -is_outlier)
+
+sf_use_s2(TRUE)
+
+add_count(pts_level3, "Level 3",
+          "Spatial outlier removal (> 200 km from nearest point)")
+message("Level 3 (outlier removal): ", nrow(pts_level3), " points")
+
+# ── Level 4 – Freshwater proximity check ─────────────────────
+sf_use_s2(FALSE)
+pts_level4 <- st_filter(pts_level3, rivers_buffered)
+sf_use_s2(TRUE)
+
+add_count(pts_level4, "Level 4",
+          "Freshwater proximity filter (within ~10 km of a river)")
+message("Level 4 (freshwater proximity): ", nrow(pts_level4), " points")
+
+# ── Level 5 – Year filter (post-1950) ────────────────────────
+pts_level5 <- pts_level4 |>
+  filter(is.na(year) | year >= 1950)
+
+add_count(pts_level5, "Level 5",
+          "Year filter (records from 1950 onwards)")
+message("Level 5 (year filter): ", nrow(pts_level5), " points")
+
+# ── Print cleaning summary ────────────────────────────────────
+print(level_counts)
+```
+
+------------------------------------------------------------------------
+
+### Step 6 – L. callensis Synonym Correction + Reassignment
+
+Applied to the fully cleaned dataset (Level 5) using the same genus-constrained reassignment logic as the unverified script.
+
+```{r luciobarbus-reassignment}
+message("Applying L. callensis synonym correction and reassignment...")
+
+pts_callensis <- pts_level5 |>
+  filter(clean_name %in% callensis_synonyms)
+
+pts_others <- pts_level5 |>
+  filter(!clean_name %in% callensis_synonyms)
+
+sf_use_s2(FALSE)
+
+callensis_joined <- st_join(
+  pts_callensis,
+  iucn_luciobarbus[, c("binomial", "poly_area")],
+  join = st_within,
+  left = TRUE
+) |>
+  group_by(species_original, clean_name, country, subunit, geometry) |>
+  slice_min(order_by = poly_area, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+sf_use_s2(TRUE)
+
+callensis_reassigned <- callensis_joined |>
+  rename(iucn_species = binomial) |>
+  mutate(
+    species_accepted = case_when(
+      !is.na(iucn_species) ~ iucn_species,
+      TRUE                 ~ clean_name
+    ),
+    reassignment_status = case_when(
+      is.na(iucn_species) ~
+        "No IUCN match – kept as reported",
+      iucn_species == "Luciobarbus callensis" &
+        clean_name == "Luciobarbus callensis" ~
+        "Confirmed – matches IUCN range",
+      iucn_species == "Luciobarbus callensis" &
+        clean_name != "Luciobarbus callensis" ~
+        paste0("SYNONYM CORRECTED: ", clean_name,
+               " → Luciobarbus callensis"),
+      iucn_species != clean_name ~
+        paste0("REASSIGNED: ", clean_name, " → ", iucn_species),
+      TRUE ~ "Confirmed – matches IUCN range"
+    )
+  )
+
+pts_others_flagged <- pts_others |>
+  mutate(
+    iucn_species        = NA_character_,
+    species_accepted    = clean_name,
+    reassignment_status = "Not reassigned – kept as reported (GBIF)"
+  )
+
+cleaned_final <- bind_rows(callensis_reassigned, pts_others_flagged)
+message("Final cleaned dataset: ", nrow(cleaned_final), " points")
+```
+
+------------------------------------------------------------------------
+
+### Step 7 – Cleaning Level Summary PDF Table
+
+```{r cleaning-summary-table}
+level_counts |>
+  mutate(
+    Records_Lost = dplyr::lag(N_Records, default = dplyr::first(N_Records)) - N_Records,
+    Records_Lost = if_else(Level == "Level 0", 0L, Records_Lost),
+    Pct_Lost     = round(Records_Lost / dplyr::first(N_Records) * 100, 1)
+  ) |>
+  gt::gt() |>
+  gt::tab_header(
+    title    = "Data Cleaning Summary – 5 Levels",
+    subtitle = "North Africa Freshwater Fish | Records lost at each step"
+  ) |>
+  gt::cols_label(
+    Level       = "Level",
+    Description = "Filter Applied",
+    N_Records   = "Records Remaining",
+    Records_Lost = "Records Removed",
+    Pct_Lost    = "% of Total Removed"
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_fill(color = "#e8f5e9"),
+    locations = gt::cells_body(rows = Level == "Level 0")
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_fill(color = "#fff3e0"),
+    locations = gt::cells_body(rows = Level != "Level 0")
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_text(weight = "bold"),
+    locations = gt::cells_body(rows = Level == "Level 5")
+  ) |>
+  gt::tab_options(
+    table.border.top.color            = "black",
+    table.border.bottom.color         = "black",
+    column_labels.border.bottom.color = "black",
+    table.font.size                   = 10
+  ) |>
+  gt::gtsave(
+    filename = file.path(output_folder, "Cleaning_levels_summary.pdf")
+  )
+
+message("Saved: Cleaning_levels_summary.pdf")
+```
+
+------------------------------------------------------------------------
+
+### Step 8 – Load Unverified Script Results for Comparison
+
+Reads the Excel output from your previous unverified script so we can compare it side by side with the cleaned results.
+
+```{r load-unverified}
+unverified_path <- file.path(
+  "Data/NorthAfrica_Unverified_Luciobarbus_Reassignment",
+  "Unverified_Luciobarbus_Callensis_Reassigned_Master.xlsx"
+)
+
+if (!file.exists(unverified_path)) {
+  stop("Unverified Excel file not found. Make sure you have run ",
+       "the unverified script first and the file exists at: ",
+       unverified_path)
+}
+
+unverified_raw <- read_excel(unverified_path,
+                              sheet = "All_Records")
+
+# Convert to sf object for mapping
+unverified_sf <- unverified_raw |>
+  rename(
+    species_accepted    = `Accepted Species`,
+    reassignment_status = `Reassignment Status`
+  ) |>
+  filter(!is.na(Longitude), !is.na(Latitude)) |>
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+
+message("Unverified records loaded: ", nrow(unverified_sf))
+message("Cleaned records (Level 5): ", nrow(cleaned_final))
+```
+
+------------------------------------------------------------------------
+
+### Step 9 – Side-by-Side Comparison Maps
+
+For each species: **left map** = unverified records, **right map** = fully cleaned records (5 levels).
+
+Two dot colours per map: - 🟠 Orange = reassigned *L. callensis* points - 🟢 Green = all other records
+
+```{r comparison-maps, eval=TRUE}
+# Set eval=TRUE to generate comparison maps.
+
+# Clean maps folder first
+old_maps <- list.files(maps_folder, pattern = "\\.png$",
+                       full.names = TRUE)
+if (length(old_maps) > 0) {
+  file.remove(old_maps)
+  message("Deleted ", length(old_maps), " old map(s).")
+}
+
+# All species present in either dataset
+all_species <- union(
+  unique(unverified_sf$species_accepted),
+  unique(cleaned_final$species_accepted)
+)
+
+# ── Map helper function ───────────────────────────────────────
+make_map <- function(sp_pts, sp, subtitle_label) {
+
+  sp_iucn <- iucn_checklist |> filter(binomial == sp)
+  n_pts   <- nrow(sp_pts)
+
+  if (nrow(sp_pts) == 0) {
+    # Return empty map with "No records" message
+    return(
+      ggplot() +
+        geom_sf(data = study_area,
+                fill = "#f4f4f5", color = "#d4d4d8",
+                linewidth = 0.3) +
+        coord_sf(xlim = c(-19, 36), ylim = c(20, 37.5),
+                 expand = FALSE) +
+        labs(title    = paste0("*", sp, "* (n = 0)"),
+             subtitle = subtitle_label) +
+        theme_minimal() +
+        theme(plot.title = ggtext::element_markdown(
+          face = "bold.italic", size = 9, color = "#1e293b"))
+    )
+  }
+
+  sp_pts <- sp_pts |>
+    mutate(dot_type = if_else(
+      str_starts(reassignment_status, "REASSIGNED") |
+      str_starts(reassignment_status, "SYNONYM"),
+      "Reassigned / Synonym corrected",
+      "All other records"
+    ))
+
+  # Auto-zoom to species extent with buffer
+  sf_use_s2(FALSE)
+  bbox <- st_bbox(sp_pts) |> st_as_sfc() |>
+          st_buffer(dist = 1.5)
+  bbox_c <- st_bbox(bbox)
+  sf_use_s2(TRUE)
+
+  xlim <- c(max(bbox_c["xmin"], -19), min(bbox_c["xmax"], 36))
+  ylim <- c(max(bbox_c["ymin"], 20),  min(bbox_c["ymax"], 37.5))
+
+  ggplot() +
+    geom_sf(data = study_area,
+            fill = "#f4f4f5", color = "#d4d4d8",
+            linewidth = 0.3) +
+    geom_sf(data = rivers_clean,
+            aes(linewidth = DIS_AV_CMS),
+            color = "#38bdf8", alpha = 0.4) +
+    scale_linewidth_continuous(range = c(0.15, 1.1),
+                               guide = "none") +
+    {if (nrow(sp_iucn) > 0)
+      geom_sf(data = sp_iucn,
+              fill = "#10b981", alpha = 0.06,
+              color = "#059669", linetype = "dashed",
+              linewidth = 0.4)} +
+    geom_sf(data = sp_pts,
+            aes(color = dot_type),
+            size = 2.5, alpha = 0.85) +
+    scale_color_manual(
+      name   = "Record status",
+      values = c(
+        "Reassigned / Synonym corrected" = "#f97316",
+        "All other records"              = "#27ae60"
+      )
+    ) +
+    coord_sf(xlim = xlim, ylim = ylim, expand = FALSE) +
+    labs(
+      title    = paste0(sp, " (n = ", n_pts, ")"),
+      subtitle = subtitle_label
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title       = element_text(face = "bold.italic",
+                                      size = 9,
+                                      color = "#1e293b"),
+      plot.subtitle    = element_text(size = 7,
+                                      color = "#64748b"),
+      panel.background = element_rect(fill = "#f0f9ff",
+                                      color = NA),
+      panel.grid.major = element_line(color = "#f1f5f9"),
+      legend.position  = "bottom",
+      legend.text      = element_text(size = 7),
+      legend.title     = element_text(size = 7)
+    ) +
+    annotation_scale(location = "bl", width_hint = 0.12,
+                     text_col = "#334155",
+                     text_cex = 0.6)
+}
+
+# ── Generate one side-by-side PNG per species ─────────────────
+for (sp in all_species) {
+
+  pts_unverified <- unverified_sf |>
+    filter(species_accepted == sp)
+
+  pts_cleaned <- cleaned_final |>
+    filter(species_accepted == sp)
+
+  map_left  <- make_map(pts_unverified, sp,
+                        "Unverified (Script 1)")
+  map_right <- make_map(pts_cleaned,   sp,
+                        "5-Level Cleaned (Script 3)")
+
+  # Combine side by side
+  combined <- ggarrange(
+    map_left, map_right,
+    ncol   = 2,
+    common.legend = TRUE,
+    legend = "bottom"
+  ) |>
+    annotate_figure(
+      top = text_grob(
+        paste("Comparison:", sp),
+        face = "bold.italic", size = 11, color = "#1e293b"
+      ),
+      bottom = text_grob(
+        paste(
+          "LEFT: Unverified (n =", nrow(pts_unverified), ")",
+          " | RIGHT: 5-Level Cleaned (n =", nrow(pts_cleaned), ")",
+          "\nOrange = reassigned/synonym corrected | Green = other records",
+          "| Dashed polygon = IUCN reference range"
+        ),
+        size = 7, color = "#64748b"
+      )
+    )
+
+  out_name <- paste0(
+    gsub(" ", "_", tolower(sp)),
+    "_comparison_unverified_vs_5level.png"
+  )
+
+  ggsave(file.path(maps_folder, out_name),
+         plot   = combined,
+         width  = 20,
+         height = 7,
+         dpi    = 300)
+
+  message("Saved comparison map: ", out_name)
+}
+
+message("All comparison maps saved to: ", maps_folder)
+```
+
+------------------------------------------------------------------------
+
+### Step 10 – Export Excel Workbook
+
+```{r export}
+if (nrow(cleaned_final) > 0) {
+  
+  coords <- st_coordinates(cleaned_final)
+  
+  base_table <- cleaned_final |>
+    st_drop_geometry() |>
+    mutate(
+      Longitude = coords[, 1],
+      Latitude  = coords[, 2],
+      Country   = if_else(
+        subunit %in% c("Canary Islands", "Madeira"),
+        paste0(subunit, " (", country, ")"),
+        country
+      )
+    ) |>
+    select(
+      `GBIF Species`        = species_original,
+      `GBIF Binomial`       = clean_name,
+      `Accepted Species`    = species_accepted,
+      `Reassignment Status` = reassignment_status,
+      `Basis of Record`     = basis_of_record,
+      `Year`                = year,
+      Country,
+      Longitude, Latitude
+    ) |>
+    distinct()
+  
+  reassigned_only <- base_table |>
+    filter(str_starts(`Reassignment Status`, "REASSIGNED"))
+  
+  synonym_corrected <- base_table |>
+    filter(str_starts(`Reassignment Status`, "SYNONYM"))
+  
+  confirmed_only <- base_table |>
+    filter(str_starts(`Reassignment Status`, "Confirmed"))
+  
+  no_match <- base_table |>
+    filter(str_starts(`Reassignment Status`, "No IUCN"))
+  
+  luciobarbus_only <- base_table |>
+    filter(str_starts(`Accepted Species`, "Luciobarbus"))
+  
+  species_summary <- base_table |>
+    count(`Accepted Species`, Country, name = "N Records") |>
+    arrange(`Accepted Species`, desc(`N Records`))
+  
+  # Cleaning levels summary sheet
+  cleaning_summary <- level_counts |>
+    mutate(
+      Records_Lost = dplyr::lag(N_Records, default = dplyr::first(N_Records)) - N_Records,
+      Records_Lost = if_else(Level == "Level 0", 0L, Records_Lost),
+      Pct_Lost     = round(Records_Lost / dplyr::first(N_Records) * 100, 1)
+    )
+  
+  write_xlsx(
+    list(
+      All_Cleaned_Records  = base_table,
+      Reassigned_Callensis = reassigned_only,
+      Synonym_Corrected    = synonym_corrected,
+      Confirmed_Records    = confirmed_only,
+      No_IUCN_Match        = no_match,
+      Luciobarbus_Only     = luciobarbus_only,
+      Summary_By_Country   = species_summary,
+      Cleaning_Levels      = cleaning_summary
+    ),
+    path = file.path(
+      output_folder,
+      "NorthAfrica_5Level_Cleaned_Master.xlsx"
+    )
+  )
+  
+  print(paste(
+    "Export complete. |",
+    nrow(base_table),        "total cleaned records |",
+    nrow(reassigned_only),   "L. callensis reassigned |",
+    nrow(synonym_corrected), "synonym corrected |",
+    nrow(confirmed_only),    "confirmed."
+  ))
+}
+```

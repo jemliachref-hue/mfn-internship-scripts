@@ -1,0 +1,671 @@
+---
+title: "North Africa Freshwater Fish – Verified Records with Luciobarbus callensis Genus-Constrained Reassignment"
+author: "Achref Jemli"
+format: docx
+editor: visual
+markdown: 
+  wrap: 60
+editor_options: 
+  chunk_output_type: console
+---
+
+## Overview
+
+This script produces a **verified** distribution dataset for freshwater fishes of North Africa, the Canary Islands, and Madeira. Two independent filters guarantee record quality:
+
+1.  **Basis of record filter** — only `HUMAN_OBSERVATION` and `PRESERVED_SPECIMEN` records are downloaded from GBIF. Machine observations, literature records, and unknown-basis records are excluded at download time.
+
+2.  **IUCN range filter** — after download, every point is checked against IUCN range polygons. Only points that fall **strictly inside** the IUCN polygon of their reported species are retained. Points outside all known ranges are discarded (unlike the unverified workflow where they are kept).
+
+On top of these two filters, ***Luciobarbus callensis*** records receive a **genus-constrained reassignment**: if a verified *L. callensis* point falls inside the IUCN polygon of another *Luciobarbus* species, it is reassigned to that species. The one-to-many overlap problem is solved by keeping only the **smallest matching polygon** (most specific range). This reassignment is applied exclusively to *L. callensis* — all other species are confirmed as-is by their own IUCN range.
+
+Outcome per point:
+
+- **Confirmed** – point falls inside its own reported IUCN range
+- **Reassigned** – *L. callensis* point reassigned to the *Luciobarbus* species with the smallest containing polygon
+- **Discarded** – point falls outside all IUCN ranges (removed; not exported)
+
+------------------------------------------------------------------------
+
+### Step 1 – Libraries
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(readxl)
+library(writexl)
+library(sf)
+library(lwgeom)
+library(rgbif)
+library(rnaturalearth)
+library(ggspatial)
+library(ggpubr)
+library(ggplot2)
+library(gt)
+library(flextable)
+
+# Resolve conflicts explicitly — always use flextable versions
+library(conflicted)
+conflicts_prefer(flextable::border)
+conflicts_prefer(flextable::font)
+conflicts_prefer(flextable::rotate)
+conflicts_prefer(flextable::compose)
+conflicts_prefer(dplyr::filter)
+conflicts_prefer(dplyr::select)
+conflicts_prefer(dplyr::rename)
+conflicts_prefer(dplyr::count)
+conflicts_prefer(dplyr::mutate)
+conflicts_prefer(dplyr::summarise)
+```
+
+------------------------------------------------------------------------
+
+### Step 2 – Load Species Checklist
+
+```{r load-checklist}
+output_folder <- "Data/NorthAfrica_Verified_Luciobarbus_Reassignment"
+maps_folder   <- file.path(output_folder, "maps")
+
+for (f in c(output_folder, maps_folder)) {
+  if (!dir.exists(f)) {
+    dir.create(f, recursive = TRUE)
+    message("Created folder: ", f)
+  }
+}
+# in this step you read your data input
+species_df   <- read_excel("Data/Freshwater fishes of the Western Palaearctics 15.02.26.xlsx")
+species_list <- species_df |> pull(Species) |> unique() |> na.omit()
+
+# Strip author strings → keep only "Genus species"
+clean_names <- gsub("^(\\w+\\s+\\w+).*$", "\\1", species_list) |>
+               trimws() |> unique()
+
+print(paste("Loaded", length(species_list), "entries →",
+            length(clean_names), "unique binomials."))
+```
+
+------------------------------------------------------------------------
+
+### Step 3 – Geographic Infrastructure
+
+```{r geo-setup}
+# ── Country + island mask ─────────────────────────────────────
+world_subunits <- ne_states(returnclass = "sf")
+st_agr(world_subunits) <- "constant"
+
+study_area <- world_subunits |>
+  filter(
+    admin %in% c("Morocco", "Algeria", "Tunisia",
+                 "Libya", "Egypt", "Western Sahara") |
+    name  %in% c("Canary Islands", "Madeira")
+  )
+
+# ── IUCN polygons ─────────────────────────────────────────────
+message("Loading IUCN range layers...")
+load_iucn <- function(layer) {
+  st_read("Data/IUCN_data/FW_FISH", layer = layer, quiet = TRUE) |>
+    st_transform(crs = 4326) |>
+    st_make_valid() |>
+    mutate(binomial = as.character(sci_name))
+}
+
+iucn_all <- bind_rows(
+  load_iucn("FW_FISH_PART1"),
+  load_iucn("FW_FISH_PART2"),
+  load_iucn("FW_FISH_PART3")
+) |>
+  # Second validity pass: bind_rows() can expose crossing edges
+  # that were not caught per-part
+  st_make_valid()
+
+# Compute polygon area for tiebreaking (smallest = most specific)
+# sf_use_s2(FALSE) avoids the strict S2 geometry checker which
+# raises crossing-edge errors even on geometries that are valid
+# enough for planar area computation
+sf_use_s2(FALSE)
+iucn_all <- iucn_all |>
+  mutate(poly_area = as.numeric(st_area(geometry)))
+sf_use_s2(TRUE)
+
+# ── Two IUCN subsets ──────────────────────────────────────────
+
+# 1. Full checklist subset — for verification filter + map polygons
+iucn_checklist <- iucn_all |> filter(binomial %in% clean_names)
+message("IUCN polygons retained for checklist species: ", nrow(iucn_checklist))
+
+# 2. Luciobarbus-only subset — for L. callensis reassignment only
+iucn_luciobarbus <- iucn_checklist |>
+  filter(str_starts(binomial, "Luciobarbus"))
+message("IUCN polygons retained for Luciobarbus genus: ",
+        nrow(iucn_luciobarbus),
+        " (", n_distinct(iucn_luciobarbus$binomial), " species)")
+
+# ── HydroRIVERS ───────────────────────────────────────────────
+hydro_raw <- st_read("Data/HydroRivers_files/HydroRIVERS_v10_af.shp",
+                     quiet = TRUE)
+st_agr(hydro_raw) <- "constant"
+
+sf_use_s2(FALSE)
+rivers_clean <- st_intersection(hydro_raw, study_area) |>
+  st_transform(crs = 4326) |>
+  filter(DIS_AV_CMS > 0.02)
+sf_use_s2(TRUE)
+```
+
+------------------------------------------------------------------------
+
+### Step 4 – Download Verified GBIF Points
+
+Only `HUMAN_OBSERVATION` and `PRESERVED_SPECIMEN` records are downloaded. This is applied at the GBIF query level so no unverified records ever enter the pipeline.
+
+```{r gbif-download}
+# Accepted basis-of-record values
+verified_basis <- c("HUMAN_OBSERVATION", "PRESERVED_SPECIMEN")
+
+cache_folder <- "Data/gbif_cache_verified_luciobarbus_reassign"
+if (!dir.exists(cache_folder)) dir.create(cache_folder, recursive = TRUE)
+
+all_raw_points <- list()
+
+for (sp in species_list) {
+  clean_sp  <- gsub("^(\\w+\\s+\\w+).*$", "\\1", sp) |> trimws()
+  safe_name <- gsub("[^[:alnum:]]", "_", tolower(clean_sp)) |>
+               gsub("_+", "_", x = _)
+  cache_file <- file.path(cache_folder, paste0(safe_name, "_verified.rds"))
+
+  # ── Cached? Skip download ─────────────────────────────────
+  if (file.exists(cache_file)) {
+    message("🔄 [Cached] ", clean_sp)
+    pts <- readRDS(cache_file)
+    if (nrow(pts) > 0) all_raw_points[[sp]] <- pts
+    next
+  }
+
+  pts <- tibble(species_original = character(),
+                clean_name       = character(),
+                basis_of_record  = character(),
+                geometry         = st_sfc()) |>
+         st_as_sf(crs = 4326)
+
+  # Download HUMAN_OBSERVATION and PRESERVED_SPECIMEN separately
+  # then combine (rgbif does not support OR logic in one call)
+  records_list <- list()
+
+  for (basis in verified_basis) {
+    message("📥 [GBIF] ", clean_sp, " – ", basis)
+    res <- tryCatch(
+      occ_data(
+        scientificName = clean_sp,
+        hasCoordinate  = TRUE,
+        basisOfRecord  = basis,
+        limit          = 1000
+      ),
+      error = function(e) NULL
+    )
+
+    if (!is.null(res$data) && nrow(res$data) > 0 &&
+        all(c("decimalLatitude", "decimalLongitude") %in% names(res$data))) {
+
+      df <- res$data |>
+        select(decimalLatitude, decimalLongitude) |>
+        filter(!is.na(decimalLatitude), !is.na(decimalLongitude)) |>
+        mutate(species_original = sp,
+               clean_name       = clean_sp,
+               basis_of_record  = basis)
+
+      if (nrow(df) > 0) records_list[[basis]] <- df
+    }
+  }
+
+  if (length(records_list) > 0) {
+    combined <- bind_rows(records_list) |>
+      distinct(decimalLatitude, decimalLongitude, .keep_all = TRUE)
+
+    sp_sf <- st_as_sf(combined,
+                      coords = c("decimalLongitude", "decimalLatitude"),
+                      crs = 4326)
+    sf_use_s2(FALSE)
+    # Clip to study area bounding box
+    # Keep country and subunit for Excel export
+    pts <- st_intersection(sp_sf, study_area) |>
+           select(species_original, clean_name, basis_of_record,
+                  country = admin, subunit = name)
+    sf_use_s2(TRUE)
+  }
+
+  tryCatch(saveRDS(pts, cache_file),
+           error = function(e) warning("Cache write failed: ", sp))
+  if (nrow(pts) > 0) all_raw_points[[sp]] <- pts
+  Sys.sleep(0.1)
+}
+
+raw_points_all <- if (length(all_raw_points) > 0) {
+  bind_rows(all_raw_points) |> st_as_sf()
+} else {
+  tibble(species_original = character(), clean_name = character(),
+         basis_of_record  = character(),
+         geometry         = st_sfc()) |> st_as_sf(crs = 4326)
+}
+
+print(paste("Total verified raw points inside study area:", nrow(raw_points_all)))
+```
+
+------------------------------------------------------------------------
+
+### Step 5 – IUCN Verification Filter
+
+Every point (except *L. callensis*, handled separately in Step 6) must fall **strictly inside** its own reported species IUCN range polygon to be retained. Points outside all IUCN ranges are discarded here — this is what makes this dataset verified.
+
+```{r iucn-verification-filter}
+message("Applying IUCN verification filter to non-callensis species...")
+
+# ── L. callensis synonyms (FishBase verified) ─────────────────
+# All these names refer to the same valid species: Luciobarbus callensis
+callensis_synonyms <- c(
+  "Luciobarbus callensis",
+  "Luciobarbus ksibi",
+  "Luciobarbus antinorii",
+  "Luciobarbus figuiguensis",
+  "Luciobarbus massaensis"
+)
+
+# ── Split: L. callensis + synonyms handled separately in Step 6
+pts_callensis <- raw_points_all |>
+  filter(clean_name %in% callensis_synonyms)
+
+pts_others <- raw_points_all |>
+  filter(!clean_name %in% callensis_synonyms)
+
+message("  L. callensis + synonym points: ", nrow(pts_callensis))
+message("  All other species points:      ", nrow(pts_others))
+
+# ── Verify non-callensis points against their own IUCN range ──
+sf_use_s2(FALSE)
+
+others_joined <- st_join(
+  pts_others,
+  iucn_checklist[, "binomial"],
+  join = st_within,
+  left = TRUE
+)
+
+sf_use_s2(TRUE)
+
+# Keep only points where the IUCN species matches the GBIF name
+pts_others_verified <- others_joined |>
+  filter(!is.na(binomial), binomial == clean_name) |>
+  mutate(
+    species_accepted    = clean_name,
+    reassignment_status = "Confirmed – matches IUCN range"
+  ) |>
+  select(species_original, clean_name, basis_of_record,
+         country, subunit, geometry,
+         species_accepted, reassignment_status) |>
+  distinct()
+
+message("  Non-callensis points retained after IUCN filter: ",
+        nrow(pts_others_verified),
+        " (discarded: ", nrow(pts_others) - nrow(pts_others_verified), ")")
+
+# ── Status summary as PDF table ───────────────────────────────
+status_summary <- pts_others_verified |>
+  st_drop_geometry() |>
+  count(reassignment_status, sort = TRUE) |>
+  rename(
+    Status      = reassignment_status,
+    `N Records` = n
+  )
+
+status_summary |>
+  gt::gt() |>
+  gt::tab_header(
+    title    = "Verification Status Overview",
+    subtitle = "North Africa Freshwater Fish – Verified Records (non-Luciobarbus callensis)"
+  ) |>
+  gt::cols_label(
+    Status      = "Status",
+    `N Records` = "N Records"
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_fill(color = "#e8f5e9"),
+    locations = gt::cells_body(rows = grepl("^Confirmed", Status))
+  ) |>
+  gt::tab_options(
+    table.border.top.color            = "black",
+    table.border.bottom.color         = "black",
+    column_labels.border.bottom.color = "black",
+    table.font.size                   = 10
+  ) |>
+  gt::gtsave(
+    filename = file.path(output_folder, "verification_status_summary.pdf")
+  )
+
+message("Saved: verification_status_summary.pdf")
+```
+
+------------------------------------------------------------------------
+
+### Step 6 – Luciobarbus callensis Genus-Constrained Reassignment
+
+*L. callensis* points are joined against **Luciobarbus-only** IUCN polygons. When a point overlaps multiple polygons, the species with the **smallest polygon area** is kept. Points that fall outside all *Luciobarbus* IUCN ranges are discarded (same strict verification rule applied to all other species above).
+
+```{r luciobarbus-reassignment}
+message("Running genus-constrained reassignment for Luciobarbus callensis + synonyms...")
+
+sf_use_s2(FALSE)
+
+callensis_joined <- st_join(
+  pts_callensis,
+  iucn_luciobarbus[, c("binomial", "poly_area")],
+  join = st_within,
+  left = TRUE
+) |>
+  # Fix one-to-many: keep only the smallest (most specific) Luciobarbus polygon
+  group_by(species_original, clean_name, basis_of_record,
+           country, subunit, geometry) |>
+  slice_min(order_by = poly_area, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+sf_use_s2(TRUE)
+
+# Discard points outside all Luciobarbus IUCN ranges
+callensis_verified <- callensis_joined |>
+  filter(!is.na(binomial)) |>
+  rename(iucn_species = binomial) |>
+  mutate(
+    species_accepted = iucn_species,
+    reassignment_status = case_when(
+      # Valid name confirmed inside its own IUCN range
+      iucn_species == "Luciobarbus callensis" &
+        clean_name == "Luciobarbus callensis" ~
+        "Confirmed – matches IUCN range",
+      
+      # Synonym correctly pooled into L. callensis IUCN range
+      iucn_species == "Luciobarbus callensis" &
+        clean_name != "Luciobarbus callensis" ~
+        paste0("SYNONYM CORRECTED: ", clean_name,
+               " → Luciobarbus callensis"),
+      
+      # Reassigned to a different Luciobarbus species
+      iucn_species != clean_name ~
+        paste0("REASSIGNED: ", clean_name, " → ", iucn_species),
+      
+      # Confirmed under correct name
+      TRUE ~ "Confirmed – matches IUCN range"
+    )
+  )
+
+message("  L. callensis + synonyms retained after IUCN filter: ",
+        nrow(callensis_verified),
+        " (discarded: ", nrow(pts_callensis) - nrow(callensis_verified), ")")
+
+# ── Recombine verified datasets ───────────────────────────────
+verified <- bind_rows(pts_others_verified, callensis_verified)
+
+message("Total verified points after all filters: ", nrow(verified))
+
+# ── Status summary as PDF table ───────────────────────────────
+status_summary_full <- verified |>
+  st_drop_geometry() |>
+  count(reassignment_status, sort = TRUE) |>
+  rename(
+    Status      = reassignment_status,
+    `N Records` = n
+  )
+
+status_summary_full |>
+  gt::gt() |>
+  gt::tab_header(
+    title    = "Verification & Reassignment Status Overview",
+    subtitle = "North Africa Freshwater Fish – Verified Records"
+  ) |>
+  gt::cols_label(
+    Status      = "Status",
+    `N Records` = "N Records"
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_fill(color = "#e8f5e9"),
+    locations = gt::cells_body(rows = grepl("^Confirmed", Status))
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_fill(color = "#fff3e0"),
+    locations = gt::cells_body(rows = grepl("^REASSIGNED", Status))
+  ) |>
+  gt::tab_style(
+    style     = gt::cell_fill(color = "#f3e5f5"),
+    locations = gt::cells_body(rows = grepl("^SYNONYM", Status))
+  ) |>
+  gt::tab_options(
+    table.border.top.color            = "black",
+    table.border.bottom.color         = "black",
+    column_labels.border.bottom.color = "black",
+    table.font.size                   = 10
+  ) |>
+  gt::gtsave(
+    filename = file.path(output_folder,
+                         "reassignment_status_summary.pdf")
+  )
+
+message("Saved: Verified_reassignment_status_summary.pdf")
+```
+
+------------------------------------------------------------------------
+
+### Step 7 – Reassignment Detail Table
+
+Shows how *Luciobarbus callensis* verified records were redistributed across *Luciobarbus* species.
+
+```{r reassignment-detail}
+reassignment_detail <- verified |>
+  st_drop_geometry() |>
+  filter(str_starts(reassignment_status, "REASSIGNED")) |>
+  count(clean_name, species_accepted, sort = TRUE) |>
+  rename(
+    `GBIF reported as` = clean_name,
+    `Reassigned to`    = species_accepted,
+    `N records`        = n
+  )
+
+knitr::kable(
+  reassignment_detail,
+  caption = "Luciobarbus callensis – Genus-Constrained Reassignment Summary (Verified Records)",
+  align   = c("l", "l", "r")
+)
+
+# Publication-style table
+reassignment_table <- reassignment_detail |>
+  gt() |>
+  tab_header(
+    title    = md("**Luciobarbus callensis – Reassignment Summary**"),
+    subtitle = "Verified records only | Genus-constrained: GBIF vs IUCN (Luciobarbus only)"
+  ) |>
+  tab_options(
+    table.border.top.color            = "black",
+    table.border.bottom.color         = "black",
+    column_labels.border.bottom.color = "black"
+  )
+
+gtsave(reassignment_table,
+       filename = file.path(output_folder,
+                            "luciobarbus_callensis_verified_reassignment_table.pdf"))
+```
+
+------------------------------------------------------------------------
+
+### Step 8 – Generate Verified Maps
+
+Two dot colours only:
+
+| Colour    | Meaning                                                    |
+|-----------|------------------------------------------------------------|
+| 🟠 Orange | *L. callensis* reassigned to another *Luciobarbus* species |
+| 🟢 Green  | All other verified points (confirmed inside IUCN range)    |
+
+```{r maps, eval=FALSE}
+# Set eval=TRUE to generate PNG maps for every species.
+
+final_species <- unique(verified$species_accepted)
+
+for (sp in final_species) {
+  sp_pts <- verified |>
+    filter(species_accepted == sp) |>
+    mutate(dot_type = if_else(
+      str_starts(reassignment_status, "REASSIGNED"),
+      "Reassigned L. callensis",
+      "Confirmed (IUCN)"
+    ))
+
+  # IUCN reference polygon for this species (display only)
+  sp_iucn <- iucn_checklist |> filter(binomial == sp)
+
+  p <- ggplot() +
+    geom_sf(data = study_area,
+            fill = "#f4f4f5", color = "#d4d4d8", linewidth = 0.3) +
+    geom_sf(data = rivers_clean,
+            aes(linewidth = DIS_AV_CMS), color = "#38bdf8", alpha = 0.4) +
+    scale_linewidth_continuous(range = c(0.15, 1.1), guide = "none") +
+
+    # IUCN reference polygon — dashed outline only
+    {if (nrow(sp_iucn) > 0)
+      geom_sf(data = sp_iucn,
+              fill = "#10b981", alpha = 0.06,
+              color = "#059669", linetype = "dashed", linewidth = 0.4)} +
+
+    geom_sf(data = sp_pts, aes(color = dot_type), size = 2.2, alpha = 0.85) +
+    scale_color_manual(
+      name   = "Record status",
+      values = c(
+        "Reassigned L. callensis" = "#f97316",   # orange
+        "Confirmed (IUCN)"        = "#27ae60"    # green
+      )
+    ) +
+
+    coord_sf(xlim = c(-19, 36), ylim = c(20, 37.5), expand = FALSE) +
+    theme_minimal() +
+    labs(
+      title    = paste("Distribution Map of", sp),
+      subtitle = "Verified Records – Luciobarbus callensis Genus-Constrained Reassignment",
+      x        = "Longitude", y = "Latitude",
+      caption  = paste(
+        "Orange = L. callensis reassigned to another Luciobarbus species |",
+        "Green = confirmed inside IUCN range",
+        "\nBlue lines = HydroRIVERS | Dashed polygon = IUCN reference range",
+        "\nVerified: HUMAN_OBSERVATION + PRESERVED_SPECIMEN only"
+      )
+    ) +
+    theme(
+      plot.title       = element_text(face = "bold.italic", size = 11,
+                                      color = "#1e293b"),
+      panel.background = element_rect(fill = "#f0f9ff", color = NA),
+      panel.grid.major = element_line(color = "#f1f5f9"),
+      legend.position  = "bottom"
+    ) +
+    annotation_scale(location = "bl", width_hint = 0.12, text_col = "#334155")
+
+  out_name <- paste0(gsub(" ", "_", tolower(sp)),
+                     "_verified_luciobarbus_reassigned.png")
+  ggsave(file.path(maps_folder, out_name),
+         plot = p, width = 10, height = 5.5, dpi = 300)
+  message("Saved: ", out_name)
+}
+```
+
+------------------------------------------------------------------------
+
+### Step 9 – Export Excel Workbook
+
+```{r export}
+if (nrow(verified) > 0) {
+  
+  coords <- st_coordinates(verified)
+  
+  base_table <- verified |>
+    st_drop_geometry() |>
+    mutate(
+      Longitude = coords[, 1],
+      Latitude  = coords[, 2],
+      Country   = if_else(
+        subunit %in% c("Canary Islands", "Madeira"),
+        paste0(subunit, " (", country, ")"),
+        country
+      )
+    ) |>
+    select(
+      `GBIF Species`        = species_original,
+      `GBIF Binomial`       = clean_name,
+      `Accepted Species`    = species_accepted,
+      `Reassignment Status` = reassignment_status,
+      `Basis of Record`     = basis_of_record,
+      Country,
+      Longitude, Latitude
+    ) |>
+    distinct()
+  
+  # Sheet 2 – only L. callensis records that were reassigned
+  reassigned_only <- base_table |>
+    filter(str_starts(`Reassignment Status`, "REASSIGNED"))
+  
+  # Sheet 3 – synonym corrected records
+  synonym_corrected <- base_table |>
+    filter(str_starts(`Reassignment Status`, "SYNONYM"))
+  
+  # Sheet 4 – all confirmed records
+  confirmed_only <- base_table |>
+    filter(str_starts(`Reassignment Status`, "Confirmed"))
+  
+  # Sheet 5 – per-species count summary with country breakdown
+  species_summary <- base_table |>
+    count(`Accepted Species`, Country, name = "N Records") |>
+    arrange(`Accepted Species`, desc(`N Records`))
+  
+  write_xlsx(
+    list(
+      All_Verified_Records = base_table,
+      Reassigned_Callensis = reassigned_only,
+      Synonym_Corrected    = synonym_corrected,
+      Confirmed_Records    = confirmed_only,
+      Summary              = species_summary
+    ),
+    path = file.path(output_folder,
+                     "Verified_Luciobarbus_Callensis_Reassigned_Master.xlsx")
+  )
+  
+  print(paste(
+    "Export complete.",
+    nrow(base_table),       "total verified records |",
+    nrow(reassigned_only),  "L. callensis reassigned |",
+    nrow(synonym_corrected), "synonym corrected |",
+    nrow(confirmed_only),   "confirmed records."
+  ))
+}
+
+# ── Export Luciobarbus-only Excel file ────────────────────────
+luciobarbus_table <- base_table |>
+  filter(str_starts(`Accepted Species`, "Luciobarbus"))
+
+luciobarbus_reassigned <- luciobarbus_table |>
+  filter(str_starts(`Reassignment Status`, "REASSIGNED"))
+
+luciobarbus_synonyms <- luciobarbus_table |>
+  filter(str_starts(`Reassignment Status`, "SYNONYM CORRECTED"))
+
+luciobarbus_confirmed <- luciobarbus_table |>
+  filter(str_starts(`Reassignment Status`, "Confirmed"))
+
+luciobarbus_summary <- luciobarbus_table |>
+  count(`Accepted Species`, Country, name = "N Records") |>
+  arrange(`Accepted Species`, desc(`N Records`))
+
+write_xlsx(
+  list(
+    All_Luciobarbus    = luciobarbus_table,
+    Reassigned         = luciobarbus_reassigned,
+    Synonym_Corrected  = luciobarbus_synonyms,
+    Confirmed          = luciobarbus_confirmed,
+    Summary_By_Country = luciobarbus_summary
+  ),
+  path = file.path(output_folder,
+                   "Luciobarbus_Verified_Records_Detail.xlsx")
+)
+
+message("Saved: Luciobarbus_Verified_Records_Detail.xlsx")
+```

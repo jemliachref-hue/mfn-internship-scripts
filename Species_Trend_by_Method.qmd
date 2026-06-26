@@ -1,0 +1,122 @@
+---
+title: "Species_Trend_by_Method"
+author: Achref Jemli
+format: docx
+editor: visual
+markdown: 
+  wrap: 60
+editor_options: 
+  chunk_output_type: console
+---
+
+## *Setup*
+
+```{r}
+# 1. Install/Load required packages
+install.packages("readxl")
+install.packages("mgcv")
+if (!require("tidyverse")) install.packages("tidyverse")
+if (!require("ggpubr")) install.packages("ggpubr") # For adding the equation/R2
+
+library(tidyverse)
+library(ggpubr)
+library(ggplot2)
+library(readxl)
+library(dplyr)
+library(mgcv)
+```
+
+***Step 1:*** ***Loading Data***
+
+```{r}
+file_path <-"Data/IfB_EF_BB_2002_2024_modified.xlsx"
+
+# To read the specific sheet
+df_raw <- read_excel(file_path, sheet = "Alle_Geraete")
+```
+
+***Step 2: Cleaning & Grouping Data by Method and Species***
+
+```{r}
+plot_data <- df_raw |>
+  mutate(
+    Jahr = as.numeric(as.character(Jahr)),
+    Abundance = as.numeric(as.character(EF_Fanggerät))
+  ) |>
+  filter(!is.na(Jahr), !is.na(Abundance)) |> 
+  # Added 'Fanggerät' to the grouping
+  group_by(Fanggerät, Jahr, Fischart) |>
+  summarise(                                
+    Mean_EF = mean(Abundance, na.rm = TRUE),
+    se = sd(Abundance, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+```
+
+***Step 3: Creating Main Output Folder***
+
+```{r}
+main_output_dir <- "Data/Species_Trends_by_Method"
+if (!dir.exists(main_output_dir)) {
+  dir.create(main_output_dir, recursive = TRUE)
+}
+
+# Get the list of unique methods (FG_Eboot, FG_Ewat, etc.)
+all_methods <- unique(plot_data$Fanggerät)
+```
+
+***Step 4: Nested Loop: Method -\> Species***
+
+```{r}
+for (method in all_methods) {
+  
+  # Create a subfolder for each method (e.g., "See_bentN")
+  # Use gsub to remove any invalid characters for folder names
+  safe_method_name <- gsub("[^[:alnum:]_]", "_", method)
+  method_dir <- file.path(main_output_dir, safe_method_name)
+  if (!dir.exists(method_dir)) dir.create(method_dir)
+  
+  message(paste("Processing Method:", method))
+  
+  # Filter data for the current method
+  method_df <- plot_data |> filter(Fanggerät == method)
+  all_species <- unique(method_df$Fischart)
+  
+  for (species in all_species) {
+    
+    # Filter for the specific species within that method
+    species_df <- method_df |> filter(Fischart == species)
+    
+    # Requirement: At least 6 years of data for a GAM trend
+    if(length(unique(species_df$Jahr)) >= 6) {
+      
+      p <- ggplot(species_df, aes(x = Jahr, y = Mean_EF)) +
+        # The GAM trend
+        geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs", k = 5), 
+                    color = "#2E7D32", fill = "#A5D6A7", alpha = 0.4) + 
+        # Error bars
+        geom_errorbar(aes(ymin = Mean_EF - se, ymax = Mean_EF + se), 
+                      width = 0.2, color = "#2E7D32", alpha = 0.6) +
+        # Data points
+        geom_point(color = "#1B5E20", size = 2.5) + 
+        # Labels including the method in the subtitle
+        labs(
+          title = species, 
+          subtitle = paste("Method:", method),
+          x = "Jahr", 
+          y = "Abundance index"
+        ) +
+        theme_classic() + 
+        theme(
+          plot.title = element_text(face = "italic", size = 16, hjust = 0.5),
+          plot.subtitle = element_text(size = 10, color = "gray30", hjust = 0.5)
+        )
+      
+      # Save the plot inside the method's subfolder
+      # Filename: SpeciesName_Method.png
+      file_name <- paste0(gsub(" ", "_", species), "_", safe_method_name, ".png")
+      ggsave(filename = file.path(method_dir, file_name), plot = p, width = 8, height = 6)
+    }
+  }
+}
+```

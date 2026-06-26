@@ -1,0 +1,784 @@
+---
+title: "Snail COI — Download, Clean, Align & Neighbor-Joining Tree"
+author: "Achref"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    self-contained: true
+execute:
+  warning: false
+  message: false
+---
+
+## Overview
+
+This script does everything in one pipeline:
+
+1.  **Downloads COI sequences** from NCBI GenBank for four slug families in Europe
+2.  **Cleans the FASTA** — single-line sequences, standardised headers
+3.  **Aligns sequences** — Multiple Sequence Alignment with `DECIPHER`
+4.  **Builds a Neighbor-Joining tree** — with `ape` using K80 distance model
+5.  **Visualises the tree** — with `ggtree`
+
+Families: *Limacidae*, *Milacidae*, *Agriolimacidae*, *Arionidae*
+
+------------------------------------------------------------------------
+
+## 1. Load Packages
+
+This section loads all R packages required for the pipeline. Packages are loaded from the local library — make sure all packages are installed before running this section.
+
+```{r}
+install.packages("rentrez", type = "binary")
+install.packages("phangorn", type = "binary")
+
+#| label: load-packages
+
+library(rentrez)
+library(Biostrings)
+library(DECIPHER)
+library(ape)
+library(ggtree)
+library(dplyr)
+library(stringr)
+library(tibble)
+library(readr)
+library(phangorn)
+library(ggplot2)
+options(ignore.negative.edge = TRUE)
+cat("All packages loaded successfully!\n")
+```
+
+------------------------------------------------------------------------
+
+## 2. Define Parameters
+
+We define here all parameters used throughout the pipeline: target families, gene search terms, output folder path, file names, and NCBI API settings. All output files will be saved in \`Data/output_COI/\` inside the project folder.
+
+```{r}
+#| label: parameters
+ 
+# Target families
+families <- c("Limacidae", "Milacidae", "Agriolimacidae", "Arionidae")
+
+# Gene target
+gene <- "COI[Gene] OR COX1[Gene] OR cytochrome oxidase subunit I[Title] OR cytochrome c oxidase subunit I[Title]"
+
+# Output folder — ../ goes up from Script/ to project root, then into Data/output_COI/
+output_dir <- "Data/output_COI"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+cat("Output folder ready:", output_dir, "\n")
+
+# File paths
+fasta_raw_path      <- file.path(output_dir, "snails_COI_Europe.fasta")
+fasta_filtered_path <- file.path(output_dir, "snails_COI_Europe_filtered.fasta")
+fasta_clean_path    <- file.path(output_dir, "snails_COI_clean.fasta")
+fasta_aligned_path  <- file.path(output_dir, "snails_COI_aligned.fasta")
+metadata_path       <- file.path(output_dir, "snails_COI_metadata.csv")
+tree_path           <- file.path(output_dir, "snails_COI_NJ.nwk")
+plot_path           <- file.path(output_dir, "snails_COI_NJ_tree.pdf")
+
+# NCBI settings
+batch_size  <- 100
+max_records <- 500
+sleep_time  <- 0.4
+```
+
+------------------------------------------------------------------------
+
+## 3. Build NCBI Queries
+
+We build one NCBI GenBank query per family combining three filters: the family name as organism, COI gene synonyms, a sequence length range of 200–2000 bp, and a list of 46 European countries using the GenBank `[Country]` qualifier.
+
+```{r}
+#| label: build-queries
+
+european_countries <- c(
+  "Albania", "Andorra", "Austria", "Belarus", "Belgium",
+  "Bosnia and Herzegovina", "Bulgaria", "Croatia", "Cyprus",
+  "Czech Republic", "Denmark", "Estonia", "Finland", "France",
+  "Germany", "Greece", "Hungary", "Iceland", "Ireland", "Italy",
+  "Kosovo", "Latvia", "Liechtenstein", "Lithuania", "Luxembourg",
+  "Malta", "Moldova", "Monaco", "Montenegro", "Netherlands",
+  "North Macedonia", "Norway", "Poland", "Portugal", "Romania",
+  "Russia", "San Marino", "Serbia", "Slovakia", "Slovenia",
+  "Spain", "Sweden", "Switzerland", "Turkey", "Ukraine",
+  "United Kingdom"
+)
+
+country_query <- paste0(
+  "(",
+  paste(paste0('"', european_countries, '"[Country]'), collapse = " OR "),
+  ")"
+)
+
+build_query <- function(family) {
+  paste0(
+    '"', family, '"[Organism] AND ',
+    '(', gene, ') AND ',
+    '200[SLEN]:2000[SLEN] AND ',
+    country_query
+  )
+}
+
+queries <- setNames(lapply(families, build_query), families)
+cat("Queries built for:", paste(families, collapse = ", "), "\n")
+```
+
+------------------------------------------------------------------------
+
+## 4. Search & Count Records
+
+We send each query to the NCBI nucleotide database and count the number of available records per family before downloading. This gives an overview of data availability and confirms the queries are working correctly.
+
+```{r}
+#| label: search-count
+
+search_results <- list()
+
+for (fam in families) {
+  cat("\nSearching:", fam, "...\n")
+  res <- entrez_search(
+    db          = "nucleotide",
+    term        = queries[[fam]],
+    retmax      = max_records,
+    use_history = TRUE
+  )
+  search_results[[fam]] <- res
+  cat("  ->", res$count, "records found (fetching up to", max_records, ")\n")
+  Sys.sleep(sleep_time)
+}
+```
+
+------------------------------------------------------------------------
+
+## 5. Fetch Sequences in Batches
+
+Sequences are downloaded in batches of 100 to avoid NCBI server timeouts. For each batch we fetch both the FASTA sequences and the metadata summary (accession number, organism name, sequence length, taxonomic ID, and update date). A short pause of 0.4 seconds between batches respects the NCBI rate limit of 3 requests per second.
+
+```{r}
+#| label: fetch-sequences
+
+all_sequences <- list()
+all_metadata  <- list()
+
+for (fam in families) {
+
+  res   <- search_results[[fam]]
+  ids   <- res$ids
+  n_ids <- length(ids)
+
+  if (n_ids == 0) {
+    cat("No sequences found for", fam, "-- skipping.\n")
+    next
+  }
+
+  cat("\nFetching", n_ids, "sequences for", fam, "...\n")
+
+  seq_list  <- character(0)
+  meta_list <- list()
+  starts    <- seq(1, n_ids, by = batch_size)
+
+  for (s in starts) {
+    end       <- min(s + batch_size - 1, n_ids)
+    batch_ids <- ids[s:end]
+
+    fasta_raw <- entrez_fetch(
+      db      = "nucleotide",
+      id      = batch_ids,
+      rettype = "fasta",
+      retmode = "text"
+    )
+    seq_list <- c(seq_list, fasta_raw)
+
+    summ <- entrez_summary(db = "nucleotide", id = batch_ids)
+
+    for (id in names(summ)) {
+      s_item <- summ[[id]]
+      meta_list[[id]] <- tibble(
+        accession   = s_item$caption,
+        gi          = id,
+        title       = s_item$title,
+        length_bp   = s_item$slen,
+        organism    = s_item$organism,
+        family      = fam,
+        taxid       = s_item$taxid,
+        update_date = s_item$updatedate
+      )
+    }
+
+    cat("  Fetched batch", s, "-", end, "\n")
+    Sys.sleep(sleep_time)
+  }
+
+  fasta_combined <- paste(seq_list, collapse = "\n")
+  tmp_fasta <- tempfile(fileext = ".fasta")
+  writeLines(fasta_combined, tmp_fasta)
+  dna <- readDNAStringSet(tmp_fasta)
+
+  all_sequences[[fam]] <- dna
+  all_metadata[[fam]]  <- bind_rows(meta_list)
+  cat("  ->", length(dna), "sequences parsed for", fam, "\n")
+}
+```
+
+------------------------------------------------------------------------
+
+## 6. Export Raw FASTA & Metadata
+
+All sequences from the four families are combined into a single DNAStringSet object and exported as a raw FASTA file. The metadata table is exported as a CSV file containing one row per sequence with accession, organism, family, length, and taxonomic information.
+
+```{r}
+#| label: export-raw
+
+all_dna <- Reduce(c, all_sequences)
+cat("Total sequences:", length(all_dna), "\n")
+
+writeXStringSet(all_dna, filepath = fasta_raw_path)
+cat("Raw FASTA written to:", fasta_raw_path, "\n")
+
+metadata_df <- bind_rows(all_metadata)
+write_csv(metadata_df, metadata_path)
+cat("Metadata written to:", metadata_path, "\n")
+
+metadata_df |>
+  count(family, name = "n_sequences") |>
+  knitr::kable(caption = "Sequences downloaded per family")
+```
+
+------------------------------------------------------------------------
+
+## 7. Filter Short Sequences
+
+Sequences shorter than 400 bp are removed as they represent incomplete COI barcodes that would reduce alignment quality and introduce noise in the phylogenetic analysis. The filtered sequences are exported as a separate FASTA file used in all downstream steps.
+
+```{r}
+#| label: filter
+
+min_length <- 400  # bp
+
+cat("Before filtering:", length(all_dna), "sequences\n")
+cat("Length range    :", min(width(all_dna)), "-", max(width(all_dna)), "bp\n")
+
+all_dna_filtered <- all_dna[width(all_dna) >= min_length]
+cat("After filtering :", length(all_dna_filtered), "sequences (>=", min_length, "bp)\n")
+
+writeXStringSet(all_dna_filtered, filepath = fasta_filtered_path)
+cat("Filtered FASTA written to:", fasta_filtered_path, "\n")
+```
+
+------------------------------------------------------------------------
+
+## 8. Clean the FASTA
+
+The raw GenBank FASTA headers are long and contain spaces which break many bioinformatics tools. We reformat them to a clean short format: `Accession|Organism|Family`. We then remove sequences with more than 5% ambiguous bases (N, R, Y, etc.) and remove any duplicate accessions to ensure each sequence appears only once. The final clean FASTA is exported in single-line format (no line wrapping).
+
+### 8.1 Standardise headers
+
+```{r}
+#| label: clean-headers
+
+extract_accession <- function(header) {
+  str_extract(header, "^[^\\s.]+")
+}
+
+raw_accessions <- extract_accession(names(all_dna_filtered))
+
+header_df <- tibble(
+  accession_full = names(all_dna_filtered),
+  accession      = str_remove(raw_accessions, "\\.\\d+$")
+) |>
+  left_join(
+    metadata_df |> select(accession, organism, family),
+    by = "accession"
+  ) |>
+  mutate(
+    organism_clean = str_replace_all(organism, " ", "_"),
+    new_header     = paste0(accession, "|", organism_clean, "|", family)
+  )
+
+clean_dna <- all_dna_filtered
+names(clean_dna) <- header_df$new_header
+
+cat("Clean header example:\n ", names(clean_dna)[1], "\n")
+```
+
+### 8.2 Remove ambiguous sequences
+
+```{r}
+#| label: remove-ambiguous
+
+count_ambiguous <- function(seq) {
+  bases <- strsplit(as.character(seq), "")[[1]]
+  valid <- c("A", "T", "G", "C", "-")
+  sum(!bases %in% valid) / length(bases)
+}
+
+ambig_prop <- sapply(clean_dna, count_ambiguous)
+keep       <- ambig_prop <= 0.05
+
+cat("Sequences removed (>5% ambiguous):", sum(!keep), "\n")
+cat("Sequences kept                    :", sum(keep), "\n")
+
+clean_dna <- clean_dna[keep]
+```
+
+### 8.3 Remove duplicates
+
+```{r}
+#| label: remove-duplicates
+
+clean_dna <- clean_dna[!duplicated(names(clean_dna))]
+cat("Sequences after deduplication:", length(clean_dna), "\n")
+```
+
+### 8.4 Export clean FASTA (single-line)
+
+```{r}
+#| label: export-clean
+
+writeXStringSet(clean_dna, filepath = fasta_clean_path, width = 200000L)
+cat("Clean FASTA written to:", fasta_clean_path, "\n")
+cat("Total sequences        :", length(clean_dna), "\n")
+```
+
+------------------------------------------------------------------------
+
+## 9. Multiple Sequence Alignment
+
+Multiple sequence alignment is performed using `DECIPHER::AlignSeqs()` which is optimised for DNA barcodes and handles large datasets efficiently. The alignment anchors all sequences to the same COI reading frame positions, producing a matrix of equal-length sequences ready for distance calculation. The aligned FASTA is exported in single-line format.
+
+```{r}
+#| label: alignment
+
+cat("Running alignment...\n")
+cat("(This may take a few minutes)\n\n")
+
+aligned_dna <- AlignSeqs(
+  DNAStringSet(clean_dna),
+  anchor  = NA,
+  verbose = TRUE
+)
+
+cat("\nAlignment done!\n")
+cat("Alignment width:", unique(width(aligned_dna)), "columns\n")
+
+writeXStringSet(aligned_dna, filepath = fasta_aligned_path, width = 200000L)
+cat("Aligned FASTA written to:", fasta_aligned_path, "\n")
+```
+
+------------------------------------------------------------------------
+
+## 10. Neighbor-Joining Tree
+
+We compute a pairwise genetic distance matrix using the **Kimura 2-parameter (K80)** model, which is the standard substitution model for COI barcoding studies as it accounts for different rates of transitions and transversions. The Neighbor-Joining algorithm is then applied to this distance matrix to build the tree, which is rooted at the midpoint of the longest branch. The tree is saved in Newick format for use in external tools such as FigTree or iTOL.
+
+### 10.1 Distance matrix
+
+```{r}
+#| label: distance-matrix
+
+dna_bin <- as.DNAbin(aligned_dna)
+
+cat("Computing K80 distance matrix...\n")
+dist_matrix <- dist.dna(
+  dna_bin,
+  model             = "K80",
+  pairwise.deletion = TRUE
+)
+
+cat("Distance range:", round(min(dist_matrix, na.rm = TRUE), 4),
+    "-", round(max(dist_matrix, na.rm = TRUE), 4), "\n")
+```
+
+### 10.2 Build & save NJ tree
+
+```{r}
+#| label: Build & save NJ tree
+
+nj_tree        <- nj(dist_matrix)
+nj_tree_rooted <- midpoint(nj_tree)
+
+cat("NJ tree built!\n")
+cat("Tips  :", Ntip(nj_tree_rooted), "\n")
+cat("Nodes :", Nnode(nj_tree_rooted), "\n")
+
+write.tree(nj_tree_rooted, file = tree_path)
+cat("Tree saved to:", tree_path, "\n")
+```
+
+------------------------------------------------------------------------
+
+## 11. Visualise the Tree
+
+The full NJ tree with all sequences is visualised using `ggtree`. Each tip is coloured by family and labelled with the organism name in italic. The tree is saved as a PDF at high resolution. Note that with 1648 tips the labels overlap significantly — see Section 12 for a cleaner subsampled version.
+
+### 11.1 Tip annotation
+
+```{r}
+#| label: tip-annotation
+
+tip_df <- tibble(label = nj_tree_rooted$tip.label) |>
+  mutate(
+    family   = str_extract(label, "[^|]+$"),
+    organism = str_extract(label, "(?<=\\|)[^|]+(?=\\|)")
+  )
+
+family_colours <- c(
+  "Limacidae"      = "#E63946",
+  "Milacidae"      = "#2A9D8F",
+  "Agriolimacidae" = "#E9C46A",
+  "Arionidae"      = "#457B9D"
+)
+```
+
+### 11.2 Plot the tree
+
+```{r}
+#| label: plot-tree
+#| fig-width: 14
+#| fig-height: 22
+
+p <- ggtree(nj_tree_rooted, layout = "rectangular", linewidth = 0.3) %<+% tip_df +
+  geom_tippoint(aes(color = family), size = 1.2) +
+  geom_tiplab(
+    aes(label = organism, color = family),
+    size     = 2,
+    offset   = 0.001,
+    fontface = "italic"
+  ) +
+  scale_color_manual(values = family_colours, name = "Family") +
+  theme_tree2() +
+  theme(
+    legend.position = "bottom",
+    legend.title    = element_text(size = 11, face = "bold"),
+    legend.text     = element_text(size = 10),
+    plot.title      = element_text(size = 14, face = "bold", hjust = 0.5),
+    plot.subtitle   = element_text(size = 10, hjust = 0.5, color = "grey40")
+  ) +
+  labs(
+    title    = "Neighbor-Joining Tree — Slug COI (Europe)",
+    subtitle = "K80 model | Midpoint rooted | DECIPHER alignment"
+  )
+
+p
+```
+
+### 11.3 Save as PDF
+
+```{r}
+#| label: save-plot
+
+ggsave(
+  filename = plot_path,
+  plot     = p,
+  width    = 14,
+  height   = 22,
+  device   = "pdf"
+)
+cat("Tree plot saved to:", plot_path, "\n")
+```
+
+------------------------------------------------------------------------
+
+## 12. Subsampled Tree (1 per genus)
+
+To produce a readable tree we subsample the dataset to one representative sequence per genus, selecting the longest sequence available. This reduces the dataset from 1648 sequences to 17 genera, making the tree fully readable with no overlapping labels. The family colour coding is preserved and the tree topology reflects the evolutionary relationships between slug genera across the four families in Europe.
+
+```{r}
+#| label: subsample-genus
+
+# Keep 1 sequence per genus (the longest)
+species_df2 <- tibble(
+  name       = names(clean_dna),
+  organism   = str_extract(names(clean_dna), "(?<=\\|)[^|]+(?=\\|)"),
+  family     = str_extract(names(clean_dna), "[^|]+$"),
+  seq_length = width(clean_dna)
+) |>
+  mutate(genus = str_extract(organism, "^[^_]+")) |>
+  group_by(genus) |>
+  slice_max(seq_length, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+clean_dna_sub <- clean_dna[species_df2$name]
+cat("Sequences after subsampling (1 per genus):", length(clean_dna_sub), "\n")
+
+#| label: align-sub
+
+aligned_sub <- AlignSeqs(DNAStringSet(clean_dna_sub), anchor = NA, verbose = FALSE)
+
+dna_bin_sub <- as.DNAbin(aligned_sub)
+dist_sub    <- dist.dna(dna_bin_sub, model = "K80", pairwise.deletion = TRUE)
+
+nj_sub        <- nj(dist_sub)
+nj_sub_rooted <- midpoint(nj_sub)
+
+cat("Tips:", Ntip(nj_sub_rooted), "\n")
+
+#| label: plot-sub-tree
+#| fig-width: 10
+#| fig-height: 10
+
+tip_df_sub <- tibble(label = nj_sub_rooted$tip.label) |>
+  mutate(
+    family   = str_extract(label, "[^|]+$"),
+    organism = str_extract(label, "(?<=\\|)[^|]+(?=\\|)") |>
+      str_replace_all("_", " ")
+  )
+
+options(ignore.negative.edge = TRUE)
+
+p_sub <- ggtree(nj_sub_rooted, layout = "rectangular", linewidth = 0.5) %<+% tip_df_sub +
+  geom_tippoint(aes(color = family), size = 3) +
+  geom_tiplab(
+    aes(label = organism, color = family),
+    size     = 3.5,
+    offset   = 0.002,
+    fontface = "italic"
+  ) +
+  scale_color_manual(values = family_colours, name = "Family") +
+  theme_tree2() +
+  xlim(0, 0.22) +
+  theme(
+    legend.position = "bottom",
+    legend.title    = element_text(size = 12, face = "bold"),
+    legend.text     = element_text(size = 11),
+    plot.title      = element_text(size = 14, face = "bold", hjust = 0.5),
+    plot.subtitle   = element_text(size = 10, hjust = 0.5, color = "grey40")
+  ) +
+  labs(
+    title    = "Neighbor-Joining Tree — Slug COI (Europe)",
+    subtitle = "K80 model | Midpoint rooted | 1 sequence per genus"
+  )
+
+p_sub
+
+#| label: save-sub-tree
+
+plot_path_sub <- file.path(output_dir, "snails_COI_NJ_tree_genus.pdf")
+
+ggsave(
+  filename = plot_path_sub,
+  plot     = p_sub,
+  width    = 10,
+  height   = 10,
+  device   = "pdf"
+)
+
+cat("Subsampled tree saved to:", plot_path_sub, "\n")
+```
+
+## 13. Improved Tree - Outgroup + Distance Heatmap
+
+This section extends the analysis from Section 12 by adding a biological outgroup
+(\*Helix pomatia\*, family Helicidae) to root the tree properly, and displays
+a pairwise genetic distance heatmap alongside the tree for visual comparison
+of divergence between genera.
+
+### 13.1 Download Helix pomatia as outgroup
+
+```{r}
+#| label: download-outgroup
+
+cat("Downloading Helix pomatia COI sequences...\n")
+
+outgroup_search <- entrez_search(
+  db     = "nucleotide",
+  term   = '"Helix pomatia"[Organism] AND (COI[Gene] OR COX1[Gene]) AND 500[SLEN]:700[SLEN]',
+  retmax = 5
+)
+
+outgroup_fasta <- entrez_fetch(
+  db      = "nucleotide",
+  id      = outgroup_search$ids,
+  rettype = "fasta",
+  retmode = "text"
+)
+
+tmp_out <- tempfile(fileext = ".fasta")
+writeLines(outgroup_fasta, tmp_out)
+outgroup_dna <- readDNAStringSet(tmp_out)
+
+cat("Outgroup sequences downloaded:", length(outgroup_dna), "\n")
+
+# Keep only the longest one
+outgroup_dna <- outgroup_dna[which.max(width(outgroup_dna))]
+
+# Clean header
+names(outgroup_dna) <- "Outgroup|Helix_pomatia|Helicidae"
+cat("Outgroup selected:", names(outgroup_dna), "\n")
+```
+
+### 13.2 Combine outgroup with subsampled dataset
+
+```{r}
+#| label: combine-outgroup
+
+# Combine outgroup with the 1-per-genus dataset from Section 12
+clean_dna_out <- c(clean_dna_sub, outgroup_dna)
+cat("Total sequences with outgroup:", length(clean_dna_out), "\n")
+```
+
+### **13.3 Realign with outgroup**
+
+```{r}
+#| label: align-outgroup
+
+aligned_out <- AlignSeqs(DNAStringSet(clean_dna_out), anchor = NA, verbose = FALSE)
+cat("Alignment done — width:", unique(width(aligned_out)), "columns\n")
+```
+
+### 13.4 Build NJ tree rooted with outgroup
+
+```{r}
+#| label: nj-outgroup
+
+dna_bin_out <- as.DNAbin(aligned_out)
+
+dist_out <- dist.dna(
+  dna_bin_out,
+  model             = "K80",
+  pairwise.deletion = TRUE
+)
+
+nj_out <- nj(dist_out)
+
+# Root at outgroup
+nj_out_rooted <- root(nj_out, outgroup = "Outgroup|Helix_pomatia|Helicidae", resolve.root = TRUE)
+
+cat("NJ tree built!\n")
+cat("Tips  :", Ntip(nj_out_rooted), "\n")
+cat("Nodes :", Nnode(nj_out_rooted), "\n")
+
+# Save tree
+tree_out_path <- file.path(output_dir, "snails_COI_NJ_outgroup.nwk")
+write.tree(nj_out_rooted, file = tree_out_path)
+cat("Tree saved to:", tree_out_path, "\n")
+```
+
+### 13.5 Prepare tip annotation
+
+```{r}
+#| label: tip-annotation-outgroup
+
+tip_df_out <- tibble(label = nj_out_rooted$tip.label) |>
+  mutate(family = str_extract(label, "[^|]+$")) |>
+  mutate(organism = str_extract(label, "(?<=\\|)[^|]+(?=\\|)")) |>
+  mutate(organism = str_replace_all(organism, "_", " "))
+
+family_colours_out <- c(
+  "Limacidae"      = "#E63946",
+  "Milacidae"      = "#2A9D8F",
+  "Agriolimacidae" = "#E9C46A",
+  "Arionidae"      = "#457B9D",
+  "Helicidae"      = "#6A0572"
+)
+
+cat("Tip annotation done!\n")
+print(tip_df_out)
+```
+
+### 13.6 Plot tree + distance heatmap
+
+```{r}
+#| label: plot-outgroup-heatmap
+#| fig-width: 14
+#| fig-height: 10
+
+options(ignore.negative.edge = TRUE)
+dist_df <- as.matrix(dist_out)
+
+p_out2 <- ggtree(nj_out_rooted, layout = "rectangular", linewidth = 0.6) %<+% tip_df_out +
+  geom_tippoint(aes(color = family), size = 3) +
+  scale_color_manual(values = family_colours_out, name = "Family") +
+  theme_tree2() +
+  theme(
+    legend.position = "bottom",
+    legend.title    = element_text(size = 11, face = "bold"),
+    legend.text     = element_text(size = 10),
+    plot.title      = element_text(size = 13, face = "bold", hjust = 0.5),
+    plot.subtitle   = element_text(size = 9, hjust = 0.5, color = "grey40")
+  ) +
+  labs(
+    title    = "Neighbor-Joining Tree — Slug COI (Europe)",
+    subtitle = "K80 model | Helix pomatia outgroup | 1 sequence per genus"
+  )
+
+p_final <- gheatmap(
+  p_out2,
+  as.data.frame(dist_df),
+  offset       = 0.03,
+  width        = 0.6,
+  colnames     = FALSE,
+  legend_title = "K80 distance"
+) +
+  scale_fill_gradient(
+    low  = "#FFFFFF",
+    high = "#E63946",
+    name = "K80 distance"
+  ) +
+  geom_tiplab(
+    aes(label = organism, color = family),
+    size     = 3,
+    offset   = 0.25,
+    fontface = "italic"
+  ) +
+  hexpand(0.6)
+
+p_final
+```
+
+### 13.7 Save final plot
+
+```{r}
+#| label: save-final-plot
+
+plot_final_path <- file.path(output_dir, "snails_COI_NJ_outgroup_heatmap.pdf")
+
+ggsave(
+  filename = plot_final_path,
+  plot     = p_final,
+  width    = 14,
+  height   = 10,
+  device   = "pdf"
+)
+
+cat("Final plot saved to:", plot_final_path, "\n")
+```
+
+## 14. Final Summary
+
+A summary of all steps in the pipeline: number of sequences at each filtering stage, output files generated, and their locations on disk.
+
+```{r}
+#| label: summary
+
+cat("=== Pipeline Summary ===\n\n")
+cat("Raw sequences downloaded :", length(all_dna), "\n")
+cat("After length filter      :", length(all_dna_filtered), "\n")
+cat("After quality filter     :", length(clean_dna), "\n")
+cat("Aligned sequences        :", length(aligned_dna), "\n")
+cat("NJ tree tips             :", Ntip(nj_tree_rooted), "\n\n")
+cat("Output files in", output_dir, ":\n")
+cat("  snails_COI_Europe.fasta          -- raw download\n")
+cat("  snails_COI_Europe_filtered.fasta -- filtered >= 400 bp\n")
+cat("  snails_COI_clean.fasta           -- clean headers\n")
+cat("  snails_COI_aligned.fasta         -- aligned\n")
+cat("  snails_COI_metadata.csv          -- metadata table\n")
+cat("  snails_COI_NJ.nwk               -- tree Newick format\n")
+cat("  snails_COI_NJ_tree.pdf           -- tree plot\n")
+```
+
+------------------------------------------------------------------------
+
+# Session Info
+
+R session information including R version, operating system, and versions of all packages used in this analysis. Important for reproducibility.
+
+```{r}
+#| label: session-info
+sessionInfo()
+```
